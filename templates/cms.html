@@ -16,7 +16,17 @@ p { line-height:1.5;color:#516579}
 section { background:white;border:1px solid #dce4ed;border-radius:12px;padding:24px;margin-bottom:18px}
 .grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
 label { display:block;font-weight:600}
-input:not([type=checkbox]),select { display:block;width:100%;margin-top:7px;padding:10px 12px;border:1px solid #aebed0;border-radius:6px;font:inherit;background:white}
+input:not([type=checkbox]),select,textarea { display:block;width:100%;margin-top:7px;padding:10px 12px;border:1px solid #aebed0;border-radius:6px;font:inherit;background:white}
+.catalog { width:100%;border-collapse:collapse; margin:12px 0; }
+.catalog th, .catalog td { text-align:left;padding:8px;border-bottom:1px solid #dce4ed;vertical-align:top; }
+.catalog input { margin:0; }
+.catalog-wrap { overflow-x:auto; }
+.catalog input { min-width:130px; }
+.catalog button { padding:8px 12px; }
+.catalog-toolbar { display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-bottom:12px; }
+.catalog-toolbar label { flex:1;min-width:180px; }
+.search-panel { position:sticky;top:0;z-index:1;box-shadow:0 2px 8px #152d4615; }
+[hidden] { display:none!important; }
 small { display:block;color:#596d80;font-weight:400;margin-top:5px}
 .check { display:flex;gap:10px;align-items:center;padding:8px 0}
 .check input { width:18px;height:18px;accent-color:#1769aa}
@@ -75,9 +85,13 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { 
 {% endfor %}
 </div>
 </section>
-<form method="post">
+<section class="search-panel">
+<label>Search all settings and functions<input id="cmsSearch" type="search" placeholder="Bank, RRB, report, recovery, sheet, column..." oninput="searchSettings()"></label>
+<small id="cmsSearchResults" aria-live="polite"></small>
+</section>
+<form method="post" id="settingsForm">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<section>
+<section data-settings-section>
 <h2>Appearance & defaults</h2>
 <div class="grid">
 <label>Application title<input name="title" value="{{ cms.title }}" maxlength="160" required>
@@ -95,7 +109,7 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { 
 <input type="checkbox" name="sound_enabled" {% if cms.sound_enabled %}checked{% endif %}>Sound enabled by default</label>
 </div>
 </section>
-<section>
+<section data-settings-section>
 <h2>Upload & analysis</h2>
 <div class="grid">
 <label>Maximum workbooks per upload<input type="number" name="max_files" min="1" max="500" value="{{ cms.max_files }}" required>
@@ -110,9 +124,44 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { 
 </label>
 <label class="check">
 <input type="checkbox" name="replace_upload" {% if cms.replace_upload %}checked{% endif %}>Replace previous analysis on upload by default</label>
+<label>Maximum report hierarchy depth<input type="number" name="flow_max_depth" min="1" max="100" value="{{ cms.flow_max_depth }}" required></label>
+<label class="check"><input type="checkbox" name="keyword_search" {% if cms.keyword_search %}checked{% endif %}>Keyword search across analyzer views</label>
 </div>
 </section>
-<section>
+<section data-settings-section>
+<h2>Bank master & RRB groups</h2>
+<p>Manage canonical bank names, alternate spellings and report groups. For example, assign regional rural banks to a common RRB group for the group-wise pivot. Unregistered bank names remain visible as recorded in the workbook. Uncheck Include in pivots to omit a bank from bank-wise and group-wise report totals while retaining its transaction records.</p>
+<div class="catalog-toolbar"><label>Search bank master<input id="bankSearch" type="search" placeholder="Bank name, alias or group" oninput="filterCatalog('bank')"></label><button type="button" onclick="addCatalogRow('bank')">Add bank</button><button type="button" class="secondary" onclick="addObservedBanks()">Import loaded bank names</button></div>
+<div class="catalog-wrap"><table class="catalog"><thead><tr><th>Bank name</th><th>Aliases (one per line or semicolon)</th><th>Report group</th><th>Include in pivots</th><th>Action</th></tr></thead><tbody id="bankRows"></tbody></table></div>
+<input type="hidden" name="bank_rules" id="bankRules">
+<label>Bank names excluded from credited totals<textarea id="excludedBanks" rows="3">{{ cms.excluded_credit_banks | join('
+') }}</textarea><small>Exact bank names for the Money Transfer to Others treatment. Transaction rows remain in the raw data.</small></label>
+<input type="hidden" name="excluded_credit_banks" id="excludedRules">
+</section>
+<section data-settings-section>
+<h2>Workbook sheets & column mapping</h2>
+<p>Configure the main transaction sheet and source column positions. Main sheet and alias changes apply to subsequent workbook uploads.</p>
+<label>Main sheet name keywords<textarea id="mainKeywords" rows="2">{{ cms.main_sheet_keywords | join('
+') }}</textarea></label>
+<input type="hidden" name="main_sheet_keywords" id="mainKeywordsRules">
+<div class="grid" id="mainColumns">
+{% for label in main_columns %}<label>{{ label }}<input type="number" min="1" max="200" required value="{{ cms.main_columns[loop.index0] }}"></label>{% endfor %}
+</div>
+<input type="hidden" name="main_columns" id="mainColumnRules">
+<h3>Recovery sheet rules</h3>
+<p>Map an alternate sheet name to the standard sheet name, and optionally override the source amount column (1 = A, 2 = B). Standard names include Withdrawal through ATM, Cash Withdrawal through Cheque, Withdrawal through POS, Transaction put on hold and Others Less Than 500.</p>
+<div class="catalog-toolbar"><label>Search recovery sheets<input id="sheetSearch" type="search" placeholder="Sheet or alias" oninput="filterCatalog('sheet')"></label><button type="button" onclick="addCatalogRow('sheet')">Add sheet rule</button></div>
+<div class="catalog-wrap"><table class="catalog"><thead><tr><th>Standard sheet name</th><th>Aliases</th><th>Amount column</th><th>Action</th></tr></thead><tbody id="sheetRows"></tbody></table></div>
+<input type="hidden" name="sheet_rules" id="sheetRules">
+</section>
+<section data-settings-section>
+<h2>Report filenames and export settings</h2>
+<div class="grid" id="reportPrefixes">
+{% for key,prefix in report_prefixes.items() %}<label>{{ features[key][0] }}<input data-report="{{ key }}" value="{{ cms.report_prefixes[key] }}" pattern="[A-Za-z0-9_-]+" maxlength="80" required></label>{% endfor %}
+</div>
+<input type="hidden" name="report_prefixes" id="reportPrefixRules">
+</section>
+<section data-settings-section>
 <h2>Available features</h2>
 <div class="grid">
 {% for key,(label,endpoint) in features.items() %}
@@ -121,6 +170,14 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { 
 {% endfor %}
 </div>
 </section>
+<section data-settings-section>
+<h2>Function directory</h2>
+<p>Search every web function and its controlling feature.</p>
+<label>Search functions<input id="functionSearch" type="search" placeholder="Function, endpoint, report or method" oninput="filterFunctions()"></label>
+<div class="catalog-wrap"><table class="catalog"><thead><tr><th>Function</th><th>Endpoint</th><th>Method</th><th>Feature</th><th>Status</th></tr></thead><tbody id="functionRows">
+{% for function in functions %}<tr><td>{{ function.name }}</td><td><code>{{ function.path }}</code></td><td>{{ function.method }}</td><td>{{ function.group }}</td><td>{{ 'Enabled' if function.enabled else 'Disabled' }}</td></tr>{% endfor %}
+</tbody></table></div>
+</section>
 <div class="actions">
 <button name="action" value="save">Save settings</button>
 <button class="secondary" name="action" value="reset" formnovalidate onclick="return confirm('Restore all original settings?')">Restore defaults</button>
@@ -128,5 +185,79 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { 
 </form>
 {% endif %}
 </main>
+{% if authorized %}
+<script>
+const initialBanks = {{ cms.bank_rules | tojson }};
+const initialSheets = {{ cms.sheet_rules | tojson }};
+const observedBanks = {{ observed_banks | default([]) | tojson }};
+function splitNames(value) { return value.split(/[;\n]/).map(item => item.trim()).filter(Boolean); }
+function addCatalogRow(kind, rule = {}) {
+    const row = document.createElement('tr');
+    const fields = [
+        {key:'name', value:rule.name || '', required:true},
+        {key:'aliases', value:(rule.aliases || []).join('; ')},
+        kind === 'bank' ? {key:'group',value:rule.group || ''} : {key:'amount_column',value:rule.amount_column ?? '',number:true}
+    ];
+    if(kind === 'bank') fields.push({key:'include_in_pivots', value:rule.include_in_pivots !== false, checkbox:true});
+    fields.forEach(field => {
+        const cell = document.createElement('td');
+        const input = document.createElement('input');
+        input.dataset.field = field.key;
+        input.setAttribute('aria-label', field.key.replaceAll('_',' '));
+        input.value = field.value; input.required = !!field.required;
+        if(field.checkbox) {input.type='checkbox';input.checked=field.value;}
+        else if(field.number) { input.type='number'; input.min=1; input.max=200; }
+        else input.maxLength=field.key === 'aliases' ? 3000 : 160;
+        cell.append(input);row.append(cell);
+    });
+    const action = document.createElement('td');
+    const button = document.createElement('button');button.type='button';button.className='secondary';button.textContent='Remove';
+    button.onclick=()=>row.remove();action.append(button);row.append(action);
+    document.getElementById(kind+'Rows').append(row);
+}
+function catalogRows(kind) {
+    return [...document.querySelectorAll('#'+kind+'Rows tr')].map(row=>{
+        const fields=Object.fromEntries([...row.querySelectorAll('input')].map(input=>[input.dataset.field,input.type==='checkbox' ? input.checked : input.value.trim()]));
+        fields.aliases=splitNames(fields.aliases);
+        if(kind==='sheet') fields.amount_column=fields.amount_column ? Number(fields.amount_column) : null;
+        return fields;
+    });
+}
+function filterCatalog(kind) {
+    const terms=document.getElementById(kind+'Search').value.toLowerCase().trim().split(/\s+/);
+    document.querySelectorAll('#'+kind+'Rows tr').forEach(row=>{
+        const text=[...row.querySelectorAll('input')].map(input=>input.value).join(' ').toLowerCase();
+        row.hidden=!terms.every(term=>text.includes(term));
+    });
+}
+function addObservedBanks() {
+    const existing=new Set(catalogRows('bank').flatMap(rule=>[rule.name,...rule.aliases]).map(name=>name.trim().toLowerCase()));
+    observedBanks.forEach(name=>{if(!existing.has(name.toLowerCase())) {addCatalogRow('bank',{name});existing.add(name.toLowerCase());}});
+    filterCatalog('bank');
+}
+function filterFunctions() {
+    const terms=document.getElementById('functionSearch').value.toLowerCase().trim().split(/\s+/);
+    document.querySelectorAll('#functionRows tr').forEach(row=>{row.hidden=!terms.every(term=>row.textContent.toLowerCase().includes(term));});
+}
+function searchSettings() {
+    const terms=document.getElementById('cmsSearch').value.toLowerCase().trim().split(/\s+/);
+    let count=0;
+    document.querySelectorAll('[data-settings-section]').forEach(section=>{
+        const text=(section.textContent+' '+[...section.querySelectorAll('input,textarea,select')].map(input=>input.value).join(' ')).toLowerCase();
+        section.hidden=!terms.every(term=>text.includes(term));if(!section.hidden) count++;
+    });
+    document.getElementById('cmsSearchResults').textContent=count+' matching settings sections';
+}
+initialBanks.forEach(rule=>addCatalogRow('bank',rule));initialSheets.forEach(rule=>addCatalogRow('sheet',rule));
+document.getElementById('settingsForm').addEventListener('submit',()=>{
+    document.getElementById('bankRules').value=JSON.stringify(catalogRows('bank'));
+    document.getElementById('sheetRules').value=JSON.stringify(catalogRows('sheet'));
+    document.getElementById('excludedRules').value=JSON.stringify(splitNames(document.getElementById('excludedBanks').value));
+    document.getElementById('mainKeywordsRules').value=JSON.stringify(splitNames(document.getElementById('mainKeywords').value));
+    document.getElementById('mainColumnRules').value=JSON.stringify([...document.querySelectorAll('#mainColumns input')].map(input=>Number(input.value)));
+    document.getElementById('reportPrefixRules').value=JSON.stringify(Object.fromEntries([...document.querySelectorAll('#reportPrefixes input')].map(input=>[input.dataset.report,input.value])));
+});
+</script>
+{% endif %}
 </body>
 </html>

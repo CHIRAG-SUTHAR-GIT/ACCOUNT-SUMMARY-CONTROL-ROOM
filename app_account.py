@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, send_file
+from flask import Flask, render_template, request, jsonify, send_file, has_request_context
 import pandas as pd
 import os
 import json
@@ -6,7 +6,7 @@ import io
 import re
 import tempfile
 from pathlib import Path
-from cms import register_cms, setting
+from cms import bank_name, bank_group, bank_lookup, include_bank_in_pivots, key_text, report_prefix, register_cms, setting, sheet_rule
 from datetime import datetime
 from io import BytesIO
 
@@ -80,7 +80,8 @@ def _credited_transaction_identity(value):
 
 def _is_money_transfer_to_others_bank(value):
     """Identify Money Transfer rows whose credited bank is Other/Others."""
-    return _identity_text(value) in OTHER_BANK_NAMES
+    excluded = {key_text(name) for name in setting('excluded_credit_banks')}
+    return key_text(_identity_text(value)) in excluded or key_text(bank_name(value)) in excluded
 
 
 def _money_transfer_to_others_frame(dataframe=None):
@@ -267,7 +268,7 @@ def rebuild_maps():
         # Second pass: build breakdown map with special handling for "Others Less Than 500"
         for sheet_name, sheet_info in df_other_sheets.items():
             df = sheet_info['data']
-            amount_col = sheet_info['amount_col']
+            amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
             
             is_others_less_500 = 'others less than 500' in sheet_name.lower() or 'others less then 500' in sheet_name.lower()
             
@@ -370,7 +371,7 @@ def process_excel_file(filepath, is_first_file=False):
         money_transfer_sheet = None
         for sheet in xl.sheet_names:
             print(f"DEBUG: Checking sheet '{sheet}', lowercase: '{sheet.lower()}'")
-            if 'money transfer' in sheet.lower():
+            if any(key_text(keyword) in key_text(sheet) for keyword in setting('main_sheet_keywords')):
                 money_transfer_sheet = sheet
                 print(f"DEBUG: Found Money Transfer sheet: '{money_transfer_sheet}'")
                 break
@@ -381,8 +382,12 @@ def process_excel_file(filepath, is_first_file=False):
         
         # Load main sheet
         df_new_main = pd.read_excel(xl, sheet_name=money_transfer_sheet)
-        if len(df_new_main.columns) < 16:
-            raise ValueError("Money Transfer sheet must have at least 16 columns")
+        source_positions = [position - 1 for position in setting('main_columns')]
+        if max(source_positions) >= len(df_new_main.columns):
+            raise ValueError("Main sheet does not contain all configured column positions")
+        # Keep the selected columns in the analyzer's canonical order and preserve extras.
+        remaining = [index for index in range(len(df_new_main.columns)) if index not in source_positions]
+        df_new_main = df_new_main.iloc[:, source_positions + remaining]
         # Read every sheet before replacing or merging the current dataset.
         new_sheets = {sheet: pd.read_excel(xl, sheet_name=sheet)
                       for sheet in xl.sheet_names if sheet != money_transfer_sheet}
@@ -427,7 +432,9 @@ def process_excel_file(filepath, is_first_file=False):
         df_main = df_main.reset_index(drop=True)
         
         # Load and merge other sheets
-        for sheet, df_sheet in new_sheets.items():
+        for source_sheet, df_sheet in new_sheets.items():
+            rule = sheet_rule(source_sheet)
+            sheet = rule['name'] if rule else source_sheet
             last_processing_audit['other_rows_read'] += len(df_sheet)
             
             # Determine amount column based on sheet name
@@ -470,6 +477,30 @@ def process_excel_file(filepath, is_first_file=False):
     finally:
         if 'xl' in locals():
             xl.close()
+
+def keyword_filter(records):
+    if not has_request_context() or not setting('keyword_search'):
+        return records
+    terms = request.args.get('q', '').casefold().split()
+    if not terms:
+        return records
+    result = []
+    for record in records:
+        text = json.dumps(list(record.values()), default=str, ensure_ascii=False).casefold()
+        if all(term in text for term in terms):
+            result.append(record)
+    return result
+
+
+def bank_search_terms(names):
+    canonical = {key_text(name) for name in str(names).split(';')}
+    return [alias for alias, (name, group) in bank_lookup().items() if key_text(name) in canonical]
+
+
+def recovery_column(sheet_name, default):
+    rule = sheet_rule(sheet_name)
+    return rule['amount_column'] - 1 if rule and rule['amount_column'] is not None else default
+
 
 def get_transaction_breakdown(trans_id, account_no=None):
     """Get breakdown from other sheets - ONLY NON-ZERO amounts - Optimized with breakdown_map
@@ -629,12 +660,12 @@ def get_layer_transactions(layer=1, parent_trans_id=None):
             final_status = status_info['status']
         
         # Get child bank (Optimized)
-        child_bank = str(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
+        child_bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
         child_id_str = str(child_trans_id).strip()
         if child_id_str in debited_trans_id_map:
             for c_idx in debited_trans_id_map[child_id_str]:
                 if df_main.iloc[c_idx, 5] > current_layer:
-                    child_bank = str(df_main.iloc[c_idx, 4])
+                    child_bank = bank_name(df_main.iloc[c_idx, 4])
                     break
         
         transactions.append({
@@ -642,7 +673,7 @@ def get_layer_transactions(layer=1, parent_trans_id=None):
             'acknowledgement_no': str(row.iloc[1]) if pd.notna(row.iloc[1]) else '',
             'debited_account': str(row.iloc[2]) if pd.notna(row.iloc[2]) else '',
             'debited_transaction_id': str(row.iloc[3]) if pd.notna(row.iloc[3]) else '',
-            'bank': str(row.iloc[4]) if pd.notna(row.iloc[4]) else '',
+            'bank': bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else '',
             'layer': current_layer,
             'credited_account': str(row.iloc[6]) if pd.notna(row.iloc[6]) else '',
             'ifsc_code': str(row.iloc[7]) if pd.notna(row.iloc[7]) else '',
@@ -899,12 +930,12 @@ def process_merged_account_row(data, debited_acc, credited_acc, level, parent_pa
     breakdown_text = "; ".join([f"{sheet}: ₹{amt:,.2f}" for sheet, amt in breakdown_by_sheet.items()]) if breakdown_by_sheet else "None"
     total_updated = sum(breakdown_by_sheet.values())
     
-    child_bank = str(first_row.iloc[4]) if pd.notna(first_row.iloc[4]) else ''
+    child_bank = bank_name(first_row.iloc[4]) if pd.notna(first_row.iloc[4]) else ''
     if has_children_rows and len(parent_child_map[credited_acc]) > 0:
         first_child_key = parent_child_map[credited_acc][0]
         if first_child_key in grouped_data:
             first_child_row = grouped_data[first_child_key]['rows'][0]
-            child_bank = str(first_child_row.iloc[4])
+            child_bank = bank_name(first_child_row.iloc[4])
     
     # Concatenate other fields
     acknowledgement_nos = [str(row.iloc[1]) for row in data['rows'] if pd.notna(row.iloc[1])]
@@ -919,7 +950,7 @@ def process_merged_account_row(data, debited_acc, credited_acc, level, parent_pa
         'S.No': ', '.join([str(int(row.iloc[0])) for row in data['rows'] if pd.notna(row.iloc[0])]),
         'Debited Account': debited_acc,
         'Debited Transaction ID': '; '.join(set(debited_trans_ids)),
-        'Debited Bank': str(first_row.iloc[4]) if pd.notna(first_row.iloc[4]) else '',
+        'Debited Bank': bank_name(first_row.iloc[4]) if pd.notna(first_row.iloc[4]) else '',
         'Acknowledgement No': '; '.join(set(acknowledgement_nos)),
         'Credited Account': credited_acc,
         'Credited Transaction ID': child_trans_id,
@@ -943,8 +974,10 @@ def process_merged_account_row(data, debited_acc, credited_acc, level, parent_pa
     
     return row_data
 
-def process_children_merged_account(parent_account, level, parent_path, parent_child_map, processed_row_indices, grouped_data, max_depth=20):
+def process_children_merged_account(parent_account, level, parent_path, parent_child_map, processed_row_indices, grouped_data, max_depth=None):
     """Recursively process children with merged accounts"""
+    if max_depth is None:
+        max_depth = setting('flow_max_depth')
     if level > max_depth:
         return []
     
@@ -1108,7 +1141,7 @@ def get_excluded_records():
                 'acknowledgement_no': str(row.iloc[1]) if pd.notna(row.iloc[1]) else '',
                 'debited_account': str(row.iloc[2]) if pd.notna(row.iloc[2]) else '',
                 'debited_transaction_id': str(row.iloc[3]) if pd.notna(row.iloc[3]) else '',
-                'bank': str(row.iloc[4]) if pd.notna(row.iloc[4]) else '',
+                'bank': bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else '',
                 'layer': int(row.iloc[5]) if pd.notna(row.iloc[5]) else 0,
                 'credited_account': str(row.iloc[6]) if pd.notna(row.iloc[6]) else '',
                 'ifsc_code': str(row.iloc[7]) if pd.notna(row.iloc[7]) else '',
@@ -1122,10 +1155,11 @@ def get_excluded_records():
                 'date_of_action': str(row.iloc[15]) if pd.notna(row.iloc[15]) else ''
             })
     
+    excluded_records = keyword_filter(excluded_records)
     return jsonify({
         'records': excluded_records,
         'count': len(excluded_records),
-        'total_amount': total_amount
+        'total_amount': sum(record['disputed_amount'] for record in excluded_records)
     })
 
 
@@ -1145,11 +1179,13 @@ def get_other_sheets_total():
     
     for sheet_name, sheet_info in df_other_sheets.items():
         df = sheet_info['data']
-        amount_col = sheet_info['amount_col']
+        amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
         sheet_lower = sheet_name.lower()
         
         # Determine which amount column to use
-        if 'withdrawal through atm' in sheet_lower:
+        if 'others less' not in sheet_lower and sheet_rule(sheet_name) and sheet_rule(sheet_name)['amount_column'] is not None:
+            use_col = amount_col
+        elif 'withdrawal through atm' in sheet_lower:
             # For ATM, use Disputed Amount (column 6)
             use_col = 6
         elif 'others less' in sheet_lower:
@@ -1206,11 +1242,13 @@ def get_sheet_details(sheet_name):
     
     sheet_info = df_other_sheets[sheet_name]
     df = sheet_info['data']
-    amount_col = sheet_info['amount_col']
+    amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
     sheet_lower = sheet_name.lower()
     
     # Determine which amount column to use
-    if 'withdrawal through atm' in sheet_lower:
+    if 'others less' not in sheet_lower and sheet_rule(sheet_name) and sheet_rule(sheet_name)['amount_column'] is not None:
+        use_col = amount_col
+    elif 'withdrawal through atm' in sheet_lower:
         use_col = 6  # Disputed Amount
     elif 'others less' in sheet_lower:
         use_col = None  # Fixed ₹500
@@ -1243,9 +1281,9 @@ def get_sheet_details(sheet_name):
         # Get bank name
         bank = ''
         if 'withdrawal through atm' in sheet_lower and len(row) > 11:
-            bank = str(row.iloc[11]).strip() if pd.notna(row.iloc[11]) else ''
+            bank = bank_name(row.iloc[11]) if pd.notna(row.iloc[11]) else ''
         elif len(row) > 6:
-            bank = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
+            bank = bank_name(row.iloc[6]) if pd.notna(row.iloc[6]) else ''
         
         if not bank:
             bank = 'Unknown Bank'
@@ -1311,6 +1349,7 @@ def get_sheet_details(sheet_name):
             'date': date
         })
     
+    transactions = keyword_filter(transactions)
     return jsonify({
         'sheet_name': sheet_name,
         'transactions': transactions,
@@ -1324,7 +1363,7 @@ def get_transactions():
     parent_id = request.args.get('parent_id', None)
     
     transactions = get_layer_transactions(layer, parent_id)
-    return jsonify(transactions)
+    return jsonify(keyword_filter(transactions))
 
 @app.route('/api/all-transactions')
 def get_all_transactions():
@@ -1445,14 +1484,14 @@ def get_all_transactions():
             # Bank Name Resolution
             account_bank = "N/A"
             for _, row in credited_rows.iterrows():
-                b = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                b = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
                 if b and b.lower() not in ('nan', 'none', ''):
                     account_bank = b
                     break
 
             if account_bank == "N/A":
                 for _, row in debited_rows.iterrows():
-                    b = str(row.iloc[14]).strip() if len(row) > 14 and pd.notna(row.iloc[14]) else ''
+                    b = bank_name(row.iloc[14]) if len(row) > 14 and pd.notna(row.iloc[14]) else ''
                     if b and b.lower() not in ('nan', 'none', ''):
                         account_bank = b
                         break
@@ -1505,6 +1544,8 @@ def get_all_transactions():
             all_account_summary.append({
                 'acknowledgement_no': current_ack,
                 'bank_name': account_bank,
+                'bank_group': bank_group(account_bank),
+                'bank_aliases': bank_search_terms(account_bank),
                 'account_number': display_acc,
                 'credited_transaction_id': credited_trans_id_str,
                 'total_credited': float(total_credited),
@@ -1516,7 +1557,7 @@ def get_all_transactions():
                 'breakdown_by_sheet': breakdown_text
             })
 
-    return jsonify(all_account_summary)
+    return jsonify(keyword_filter(all_account_summary))
 
 
 @app.route('/api/all-transactions-by-id')
@@ -1585,7 +1626,7 @@ def get_all_transactions_by_id():
                     credited_account_numbers.add(acc)
                 
                 # Bank name (column 4)
-                bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
                 if bank and bank.lower() not in ('nan', 'none', ''):
                     bank_names.add(bank)
                 
@@ -1650,6 +1691,8 @@ def get_all_transactions_by_id():
             all_transaction_summary.append({
                 'acknowledgement_no': current_ack,
                 'bank_name': bank_name_str,
+                'bank_group': '; '.join(sorted({bank_group(name) for name in bank_names})),
+                'bank_aliases': bank_search_terms(bank_name_str),
                 'account_number': account_numbers_str,
                 'credited_transaction_id': trans_id,
                 'debited_transaction_id': debited_trans_id_str,
@@ -1663,7 +1706,7 @@ def get_all_transactions_by_id():
                 'duplicate_entry_info': duplicate_info_str
             })
 
-    return jsonify(all_transaction_summary)
+    return jsonify(keyword_filter(all_transaction_summary))
 
 
 @app.route('/api/transaction-details/<trans_id>')
@@ -1705,7 +1748,7 @@ def get_transaction_details_flow(trans_id):
         
         # Extract all details
         debited_account = str(trans_row.iloc[2]).strip() if pd.notna(trans_row.iloc[2]) else ''
-        debited_bank = str(trans_row.iloc[4]).strip() if pd.notna(trans_row.iloc[4]) else ''
+        debited_bank = bank_name(trans_row.iloc[4]) if pd.notna(trans_row.iloc[4]) else ''
         credited_account = str(trans_row.iloc[6]).strip() if pd.notna(trans_row.iloc[6]) else ''
         credited_bank = str(trans_row.iloc[8]).strip() if pd.notna(trans_row.iloc[8]) else ''
         amount = clean_amount(trans_row.iloc[11])
@@ -1880,7 +1923,7 @@ def download_report():
             # Other sheets summary
             for sheet_name, sheet_info in df_other_sheets.items():
                 df_sheet = sheet_info['data']
-                amount_col = sheet_info['amount_col']
+                amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
                 
                 # Calculate total amount without removing duplicates
                 if len(df_sheet.columns) > amount_col:
@@ -2027,7 +2070,7 @@ def download_report():
             # Get unique banks for PARTIAL status with formulas (Column I = Debited Bank, Column U = Status, Column S = updated Amount)
             partial_banks = df[df['Status'].isin(['PARTIAL', 'PARTIAL BOTH'])]['Debited Bank'].unique()
             for bank in sorted(partial_banks):
-                if bank and str(bank).strip():
+                if bank and str(bank).strip() and include_bank_in_pivots(bank):
                     summary_ws.cell(row=bank_summary_row, column=1, value=str(bank))
                     # Count formula
                     summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!U:U,\"PARTIAL\",'Hierarchical Report'!I:I,\"{bank}\")+COUNTIFS('Hierarchical Report'!U:U,\"PARTIAL BOTH\",'Hierarchical Report'!I:I,\"{bank}\")"
@@ -2055,7 +2098,7 @@ def download_report():
             # Get unique banks for COMPLETE status with formulas
             complete_banks = df[df['Status'] == 'COMPLETE']['Debited Bank'].unique()
             for bank in sorted(complete_banks):
-                if bank and str(bank).strip():
+                if bank and str(bank).strip() and include_bank_in_pivots(bank):
                     summary_ws.cell(row=bank_summary_row, column=1, value=str(bank))
                     # Count formula
                     summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!U:U,\"COMPLETE\",'Hierarchical Report'!I:I,\"{bank}\")"
@@ -2083,7 +2126,7 @@ def download_report():
             # Get unique banks for PENDING status with formulas (Column T = Pending Amount)
             pending_banks = df[df['Status'] == 'PENDING']['Debited Bank'].unique()
             for bank in sorted(pending_banks):
-                if bank and str(bank).strip():
+                if bank and str(bank).strip() and include_bank_in_pivots(bank):
                     summary_ws.cell(row=bank_summary_row, column=1, value=str(bank))
                     # Count formula
                     summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!U:U,\"PENDING\",'Hierarchical Report'!I:I,\"{bank}\")"
@@ -2112,7 +2155,7 @@ def download_report():
         output.seek(0)
         
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'Account_Based_Report_{timestamp}.xlsx'
+        filename = f'{report_prefix("report")}_{timestamp}.xlsx'
         
         return send_file(
             output,
@@ -2247,7 +2290,7 @@ def download_leaf_nodes():
         output.seek(0)
         
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'Leaf_Nodes_Report_{timestamp}.xlsx'
+        filename = f'{report_prefix("leaf")}_{timestamp}.xlsx'
         
         return send_file(
             output,
@@ -2361,7 +2404,7 @@ def download_partial():
         output.seek(0)
         
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'Partial_Status_Report_{timestamp}.xlsx'
+        filename = f'{report_prefix("partial")}_{timestamp}.xlsx'
         
         return send_file(
             output,
@@ -2534,14 +2577,14 @@ def download_account_summary():
                 # Bank Name Resolution
                 account_bank = "N/A"
                 for _, row in credited_rows.iterrows():
-                    b = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                    b = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
                     if b and b.lower() not in ('nan', 'none', ''):
                         account_bank = b
                         break
                 
                 if account_bank == "N/A":
                     for _, row in debited_rows.iterrows():
-                        b = str(row.iloc[14]).strip() if len(row) > 14 and pd.notna(row.iloc[14]) else ''
+                        b = bank_name(row.iloc[14]) if len(row) > 14 and pd.notna(row.iloc[14]) else ''
                         if b and b.lower() not in ('nan', 'none', ''):
                             account_bank = b
                             break
@@ -2615,7 +2658,7 @@ def download_account_summary():
                     'Duplicate Entry Info': duplicate_info_str
                 })
 
-                if account_bank != "N/A":
+                if account_bank != "N/A" and include_bank_in_pivots(account_bank):
                     # 1. Total Bank Wise
                     if account_bank not in bank_data:
                         bank_data[account_bank] = {'Credited': 0, 'Debited': 0, 'Updated': 0, 'Breakdown': {}, 'Duplicate Info': []}
@@ -2634,7 +2677,7 @@ def download_account_summary():
                 if transaction.get('status') not in ('PARTIAL', 'PARTIAL BOTH'):
                     continue
                 account_bank = str(transaction.get('bank_name') or 'N/A')
-                if account_bank == 'N/A':
+                if account_bank == 'N/A' or not include_bank_in_pivots(account_bank):
                     continue
                 if account_bank not in partial_bank_data:
                     partial_bank_data[account_bank] = {
@@ -2721,6 +2764,15 @@ def download_account_summary():
             df_bank.to_excel(writer, sheet_name='Bank Wise Summary', index=False)
             df_partial_bank.to_excel(writer, sheet_name='Partial Bank Wise Summary', index=False)
             df_transaction.to_excel(writer, sheet_name='Transaction ID Wise Summary', index=False)
+            if any(rule['group'] for rule in setting('bank_rules')):
+                for source, sheet_title in ((df_bank, 'Bank Group Summary'),
+                                            (df_partial_bank, 'Partial Bank Group Summary')):
+                    if source.empty:
+                        pd.DataFrame(columns=['Acknowledgement No', 'Bank Group']).to_excel(writer, sheet_name=sheet_title, index=False)
+                        continue
+                    group_frame = source.assign(**{'Bank Group': source['Bank Name'].map(bank_group)})
+                    amounts = ['Total Credited Amount', 'Total Debited Amount', 'Updated Amount (Recovery)', 'Not Updated Amount']
+                    group_frame.groupby(['Acknowledgement No', 'Bank Group'], as_index=False)[amounts].sum().to_excel(writer, sheet_name=sheet_title, index=False)
             df_money_transfer_to_others.to_excel(
                 writer,
                 sheet_name=MONEY_TRANSFER_TO_OTHERS_SHEET,
@@ -2827,7 +2879,7 @@ def download_account_summary():
                         
         output.seek(0)
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'Account_Summary_Report_{timestamp}.xlsx'
+        filename = f'{report_prefix("account_summary")}_{timestamp}.xlsx'
         
         return send_file(
             output,
@@ -2906,7 +2958,7 @@ def download_transaction_id_summary():
                         credited_account_numbers.add(acc)
                     
                     # Bank name (column 4)
-                    bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                    bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
                     if bank and bank.lower() not in ('nan', 'none', ''):
                         bank_names.add(bank)
                     
@@ -3064,7 +3116,7 @@ def download_transaction_id_summary():
                     
         output.seek(0)
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'Transaction_ID_Summary_Report_{timestamp}.xlsx'
+        filename = f'{report_prefix("transaction_summary")}_{timestamp}.xlsx'
         
         return send_file(
             output,
@@ -3153,7 +3205,9 @@ def _flow_graph_node(position):
         'node_id': position,
         'trans_id': _flow_value(row, 3),
         'account': account,
-        'bank': _flow_value(row, 4, 'Unknown Bank'),
+        'bank': bank_name(_flow_value(row, 4, 'Unknown Bank')),
+        'bank_group': bank_group(_flow_value(row, 4, 'Unknown Bank')),
+        'bank_aliases': bank_search_terms(bank_name(_flow_value(row, 4, 'Unknown Bank'))),
         'amount': float(amount),
         'layer': layer,
         'status': status,
@@ -3180,6 +3234,7 @@ def get_flow_graph_roots():
             if node:
                 roots.append(node)
 
+        roots = keyword_filter(roots)
         return jsonify({'roots': roots, 'total_count': len(roots)})
     except Exception as error:
         print(f"Error in get_flow_graph_roots: {error}")
@@ -3201,7 +3256,7 @@ def get_flow_graph_node(node_id):
         ]
         return jsonify({
             'node': node,
-            'children': [child for child in children if child is not None],
+            'children': keyword_filter([child for child in children if child is not None]),
         })
     except Exception as error:
         print(f"Error in get_flow_graph_node: {error}")
@@ -3228,7 +3283,7 @@ def get_layer1_transactions():
                 amount = clean_amount(row.iloc[11])
                 
                 # Get bank name from column 4
-                bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else 'Unknown Bank'
+                bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else 'Unknown Bank'
                 
                 if trans_id:
                     layer1_txns.append({
@@ -3238,7 +3293,7 @@ def get_layer1_transactions():
                         'amount': amount
                     })
         
-        return jsonify({'transactions': layer1_txns})
+        return jsonify({'transactions': keyword_filter(layer1_txns)})
     except Exception as e:
         return jsonify({'error': str(e)})
 
@@ -3266,7 +3321,7 @@ def get_all_layer1_flows():
                 
                 # Get basic info
                 account = str(row.iloc[2]).strip() if pd.notna(row.iloc[2]) else ''
-                bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else 'Unknown Bank'
+                bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else 'Unknown Bank'
                 amount = clean_amount(row.iloc[11])
                 ack_no = str(row.iloc[1]).strip() if pd.notna(row.iloc[1]) else ''
                 date = str(row.iloc[10]).strip() if pd.notna(row.iloc[10]) else ''
@@ -3330,7 +3385,7 @@ def get_all_transactions_tree():
                 
             trans_id = str(row.iloc[3]).strip() if pd.notna(row.iloc[3]) else ''
             account = str(row.iloc[2]).strip() if pd.notna(row.iloc[2]) else ''
-            bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else 'Unknown Bank'
+            bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else 'Unknown Bank'
             amount = clean_amount(row.iloc[11])
             layer = int(row.iloc[5]) if pd.notna(row.iloc[5]) else 0
             
@@ -3360,7 +3415,7 @@ def get_all_transactions_tree():
         if df_other_sheets:
             for sheet_name, sheet_info in df_other_sheets.items():
                 df = sheet_info['data']
-                amount_col = sheet_info['amount_col']
+                amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
                 sheet_lower = sheet_name.lower()
                 
                 # Only count cash-out sheets
@@ -3434,7 +3489,7 @@ def build_complete_tree(trans_id, row):
     """Build complete tree node with all children recursively"""
     # Get basic info
     debited_account = str(row.iloc[2]).strip() if pd.notna(row.iloc[2]) else ''
-    debited_bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else 'Unknown Bank'
+    debited_bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else 'Unknown Bank'
     credited_account = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
     credited_bank = str(row.iloc[8]).strip() if pd.notna(row.iloc[8]) else 'Unknown Bank'
     amount = clean_amount(row.iloc[11])
@@ -3558,7 +3613,7 @@ def build_tree_from_transaction(start_idx, start_row, visited=None):
     # Get current node data
     debited_account = str(start_row.iloc[2]).strip() if pd.notna(start_row.iloc[2]) else ''
     debited_trans_id = str(start_row.iloc[3]).strip() if pd.notna(start_row.iloc[3]) else ''
-    debited_bank = str(start_row.iloc[4]).strip() if pd.notna(start_row.iloc[4]) else 'Unknown Bank'
+    debited_bank = bank_name(start_row.iloc[4]) if pd.notna(start_row.iloc[4]) else 'Unknown Bank'
     layer = int(start_row.iloc[5]) if pd.notna(start_row.iloc[5]) else 1
     credited_account = str(start_row.iloc[6]).strip() if pd.notna(start_row.iloc[6]) else ''
     credited_trans_id = str(start_row.iloc[9]).strip() if pd.notna(start_row.iloc[9]) else ''
@@ -3738,7 +3793,7 @@ def get_cashout_data(root_trans_id):
     # Process each sheet
     for sheet_name, sheet_info in df_other_sheets.items():
         df = sheet_info['data']
-        amount_col = sheet_info['amount_col']
+        amount_col = recovery_column(sheet_name, sheet_info['amount_col'])
         sheet_lower = sheet_name.lower()
         
         # Determine category
@@ -3774,6 +3829,8 @@ def get_cashout_data(root_trans_id):
             # Get amount - use disputed amount for ATM and cheque
             if category == 'others':
                 amount = setting('recovery_amount')
+            elif sheet_rule(sheet_name) and sheet_rule(sheet_name)['amount_column'] is not None:
+                amount = clean_amount(row.iloc[amount_col]) if len(row) > amount_col else 0
             elif category == 'atm':
                 # For ATM, use Disputed Amount (column 6)
                 amount = clean_amount(row.iloc[6]) if len(row) > 6 else 0
@@ -3788,27 +3845,27 @@ def get_cashout_data(root_trans_id):
             if category == 'atm':
                 # For ATM, bank name is in column 11 (Action Taken By bank)
                 if len(row) > 11:
-                    bank = str(row.iloc[11]).strip() if pd.notna(row.iloc[11]) else ''
+                    bank = bank_name(row.iloc[11]) if pd.notna(row.iloc[11]) else ''
             elif category == 'frozen':
                 # For frozen/hold, bank name is in column 6 (Action Taken By bank)
                 if len(row) > 6:
-                    bank = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
+                    bank = bank_name(row.iloc[6]) if pd.notna(row.iloc[6]) else ''
             elif category == 'others':
                 # For others, bank name is in column 6 (Action Taken By bank)
                 if len(row) > 6:
-                    bank = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
+                    bank = bank_name(row.iloc[6]) if pd.notna(row.iloc[6]) else ''
             elif category == 'cheque':
                 # For Cheque, try column 6 first (Action Taken By bank), then fallback
                 if len(row) > 6:
-                    bank = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
+                    bank = bank_name(row.iloc[6]) if pd.notna(row.iloc[6]) else ''
                 if not bank and len(row) > 4:
-                    bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                    bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
             elif category == 'pos':
                 # For POS, try column 6 first (Action Taken By bank), then fallback
                 if len(row) > 6:
-                    bank = str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else ''
+                    bank = bank_name(row.iloc[6]) if pd.notna(row.iloc[6]) else ''
                 if not bank and len(row) > 4:
-                    bank = str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else ''
+                    bank = bank_name(row.iloc[4]) if pd.notna(row.iloc[4]) else ''
             
             if not bank:
                 bank = 'Unknown Bank'
@@ -3963,7 +4020,7 @@ def download_flow_diagram(trans_id):
         html_content = generate_flow_diagram_html(data)
         
         # Create filename
-        filename = f'Flow_Diagram_{trans_id}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.html'
+        filename = f'{report_prefix("flow")}_{trans_id}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.html'
         
         # Return as downloadable file
         output = io.BytesIO()
@@ -3982,7 +4039,7 @@ def download_flow_diagram(trans_id):
 
 def generate_flow_diagram_html(data):
     """Generate standalone HTML for flow diagram"""
-    template = (Path(app.root_path) / 'templates' / 'flow_diagram.html').read_text(encoding='utf-8')
+    template = app.jinja_env.get_template('flow_diagram.html').render(cms={'keyword_search': setting('keyword_search')})
     # Prevent workbook values from closing the script element in the export.
     data_json = json.dumps(data, ensure_ascii=True).replace('<', '\\u003c')
     script = f"""<script>
@@ -4002,7 +4059,13 @@ def analyzer_health():
             'Duplicate credits': len(last_duplicate_transaction_details)}
 
 
-register_cms(app, rebuild_maps, analyzer_health)
+def observed_banks():
+    if df_main is None:
+        return []
+    return sorted({str(value).strip() for value in df_main.iloc[:, 4].dropna() if str(value).strip()})
+
+
+register_cms(app, rebuild_maps, analyzer_health, observed_banks)
 
 if __name__ == '__main__':
     app.run(debug=False, port=int(os.environ.get('PORT', 5001)),

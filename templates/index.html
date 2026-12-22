@@ -504,7 +504,7 @@
         }
     </style>
 {% if cms is defined %}<style>
-{% for key, selector in [('upload', '#fileInput, .upload-box button:first-of-type'), ('clear', '.upload-box button:last-of-type'), ('report', '#downloadBtn'), ('leaf', '#downloadLeafBtn'), ('partial', '#downloadPartialBtn'), ('account_summary', '#downloadSummaryBtn'), ('transaction_summary', '#downloadTransactionIdSummaryBtn'), ('flow', '#flowDiagramBtn'), ('excluded', '#excludedRecordsBtn')] %}
+{% for key, selector in [('upload', '#fileInput, .upload-box button:first-of-type'), ('clear', '.upload-box button:last-of-type'), ('report', '#downloadBtn'), ('leaf', '#downloadLeafBtn'), ('partial', '#downloadPartialBtn'), ('account_summary', '#downloadSummaryBtn'), ('transaction_summary', '#downloadTransactionIdSummaryBtn'), ('flow', '#flowDiagramBtn'), ('excluded', '#excludedRecordsBtn'), ('account_view', '#viewAccountBtn'), ('transaction_view', '#viewTransactionBtn'), ('recovery_view', '#otherSheetsTotal'), ('transaction_details', '.details-btn')] %}
 {% if not cms[key] %}{{ selector }} { display: none !important; }{% endif %}
 {% endfor %}
 </style>{% endif %}
@@ -609,6 +609,12 @@
             </div>
         </div>
         
+        {% if cms is not defined or cms.keyword_search %}
+        <div style="background:#fff;padding:12px 16px;margin-bottom:14px;border:1px solid #d8e2ed;border-radius:8px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <label for="keywordSearch" style="font-weight:600;color:#1976D2">Keyword search</label>
+            <input id="keywordSearch" type="search" placeholder="Bank, RRB group, account, ACK, transaction ID, status, amount..." oninput="applyFilters()" style="flex:1;min-width:240px;padding:10px;border:1px solid #aaa;border-radius:5px">
+        </div>
+        {% endif %}
         <!-- Advanced Filters Section -->
         <div style="background: #f9f9f9; padding: 20px; border-radius: 8px; margin-bottom: 20px; border: 2px solid #e0e0e0;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
@@ -620,6 +626,7 @@
             
             <div id="filterSection" style="display: none;">
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px; margin-bottom: 15px;">
+                    <div><label for="filterBankGroup">Bank / RRB group</label><select id="filterBankGroup" onchange="applyFilters()" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:4px"><option value="">All groups</option></select></div>
                     <!-- Status Filter -->
                     <div>
                         <label style="display: block; margin-bottom: 5px; font-weight: 600; color: #666; font-size: 13px;">Status</label>
@@ -898,13 +905,10 @@
                 console.log('Loaded transactions:', allTransactions.length);
                 
                 populateFilterDropdowns(allTransactions);
-                displayTransactions(allTransactions);
-                
-                // Update record count
-                document.getElementById('recordCount').textContent = `Showing ${allTransactions.length} ${currentView === 'account' ? 'account(s)' : 'transaction(s)'}`;
+                applyFilters();
                 
                 // Load other sheets total
-                loadOtherSheetsTotal();
+                {% if cms is not defined or cms.recovery_view %}loadOtherSheetsTotal();{% endif %}
             } catch (error) {
                 console.error('Error loading data:', error);
                 showMessage('Error loading data: ' + error.message, 'error');
@@ -1008,11 +1012,15 @@
         
         function populateFilterDropdowns(transactions) {
             // Populate Bank filter
-            const banks = [...new Set(transactions.map(t => t.bank_name).filter(b => b && b !== 'N/A'))].sort();
+            const banks = [...new Set(transactions.flatMap(t => String(t.bank_name || '').split(';').map(name=>name.trim())).filter(b => b && b !== 'N/A'))].sort();
+            const groups = [...new Set(transactions.flatMap(t => String(t.bank_group || '').split(';').map(name=>name.trim())).filter(Boolean))].sort();
+            const groupSelect = document.getElementById('filterBankGroup');
+            groupSelect.replaceChildren(new Option('All groups',''));
+            groups.forEach(group=>groupSelect.add(new Option(group,group)));
             const bankSelect = document.getElementById('filterBank');
             bankSelect.innerHTML = '<option value="">All Banks</option>';
             banks.forEach(bank => {
-                bankSelect.innerHTML += `<option value="${bank}">${bank}</option>`;
+                bankSelect.add(new Option(bank,bank));
             });
             
             // Populate Ack No filter
@@ -1026,9 +1034,29 @@
             }
         }
         
+        function keywordMatches(value, query) {
+            const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+            const text = JSON.stringify(value).toLowerCase();
+            return terms.every(term=>text.includes(term));
+        }
+
+        function addModalSearch(container) {
+            if (!document.getElementById('keywordSearch')) return;
+            const rows = [...container.querySelectorAll('tbody tr')];
+            if (!rows.length) return;
+            const label = document.createElement('label'); label.textContent = 'Search records';
+            const input = document.createElement('input'); input.type='search'; input.placeholder='Search any column';
+            input.style.cssText='display:block;width:100%;padding:9px;margin:8px 0;border:1px solid #aaa;border-radius:5px';
+            const count=document.createElement('small');count.setAttribute('aria-live','polite');
+            input.addEventListener('input',()=>{let visible=0;rows.forEach(row=>{const match=keywordMatches(row.textContent,input.value);row.hidden=!match;if(match)visible++;});count.textContent=`${visible} of ${rows.length} records`;});
+            label.append(input,count);container.prepend(label);
+        }
+
         function applyFilters() {
             const status = document.getElementById('filterStatus').value;
             const bank = document.getElementById('filterBank').value;
+            const group = document.getElementById('filterBankGroup').value;
+            const keyword = document.getElementById('keywordSearch')?.value || '';
             const ackNo = document.getElementById('filterAckNo') ? document.getElementById('filterAckNo').value : '';
             
             const minDisputed = parseFloat(document.getElementById('filterMinDisputed').value) || 0;
@@ -1043,6 +1071,8 @@
             const sortBy = document.getElementById('filterSort').value;
             
             let filtered = allTransactions.filter(trans => {
+                if (!keywordMatches(Object.values(trans), keyword)) return false;
+                if (group && !String(trans.bank_group || '').split(';').map(value=>value.trim()).includes(group)) return false;
                 // Status filter
                 if (status) {
                     const transStatus = (trans.status || '').trim().toUpperCase();
@@ -1051,7 +1081,7 @@
                 }
                 
                 // Bank filter
-                if (bank && trans.bank_name !== bank) return false;
+                if (bank && !String(trans.bank_name || '').split(';').map(value=>value.trim()).includes(bank)) return false;
                 
                 // Ack No filter
                 if (ackNo && trans.acknowledgement_no !== ackNo) return false;
@@ -1062,7 +1092,7 @@
                 if (trans.updated_amount < minUpdated || trans.updated_amount > maxUpdated) return false;
                 
                 // Account search
-                if (accountSearch && !trans.account_number.toLowerCase().includes(accountSearch)) return false;
+                if (accountSearch && !String(trans.account_number || '').toLowerCase().includes(accountSearch)) return false;
                 
                 return true;
             });
@@ -1141,6 +1171,8 @@
         function clearFilters() {
             SoundNotification.click();
             document.getElementById('filterStatus').value = '';
+            document.getElementById('filterBankGroup').value = '';
+            if(document.getElementById('keywordSearch')) document.getElementById('keywordSearch').value = '';
             document.getElementById('filterBank').value = '';
             document.getElementById('filterCreditedBank').value = '';
             document.getElementById('filterLayer').value = '';
@@ -1670,6 +1702,7 @@
                 `;
                 
                 modalBody.innerHTML = html;
+                addModalSearch(modalBody);
             } catch (error) {
                 console.error('Error in showTransactionDetails:', error);
                 modalBody.innerHTML = `<p class="no-data">Error loading details: ${error.message}</p>`;
@@ -1751,6 +1784,7 @@
                 `;
                 
                 modalBody.innerHTML = html;
+                addModalSearch(modalBody);
             } catch (error) {
                 console.error('Error in showAccountDetails:', error);
                 modalBody.innerHTML = `<p class="no-data">Error loading details: ${error.message}</p>`;
@@ -1883,6 +1917,7 @@
                 html += '</tbody></table>';
                 
                 modalBody.innerHTML = html;
+                addModalSearch(modalBody);
                 
             } catch (error) {
                 modalBody.innerHTML = `<p class="no-data">Error loading details: ${error.message}</p>`;
@@ -2030,6 +2065,7 @@
                 
                 html += '</tbody></table></div>';
                 modalBody.innerHTML = html;
+                addModalSearch(modalBody);
             } catch (error) {
                 modalBody.innerHTML = `<div style="text-align: center; padding: 40px; color: #e74c3c;">Error: ${error.message}</div>`;
             }
@@ -2098,6 +2134,7 @@
                 }
                 
                 modalBody.innerHTML = html;
+                addModalSearch(modalBody);
             } catch (error) {
                 modalBody.innerHTML = `<div style="text-align: center; padding: 40px; color: #e74c3c;">Error: ${error.message}</div>`;
             }

@@ -658,6 +658,7 @@
     <div class="header">
         <h1>🔄 Transaction Flow Diagram</h1>
         <div class="controls">
+            {% if cms is not defined or cms.keyword_search %}<input id="flowKeyword" type="search" placeholder="Search bank, group, transaction, account, status..." aria-label="Search flow transactions" style="padding:10px;border:1px solid #bbb;border-radius:6px;min-width:260px" oninput="searchFlow()">{% endif %}
             <select id="transactionSelect">
                 <option value="">Select a Layer 1 Transaction...</option>
             </select>
@@ -1255,6 +1256,14 @@
         // only Layer 1 transactions; opening a node shows that row at the
         // centre and every directly associated transaction in the next layer.
         let graphRoots = [];
+        function matchesFlow(node) {
+            const query = (document.getElementById('flowKeyword')?.value || '').trim().toLowerCase();
+            return query.split(/\s+/).filter(Boolean).every(term=>JSON.stringify(Object.values(node)).toLowerCase().includes(term));
+        }
+        function searchFlow() {
+            graphPopulateTransactionSelect();
+            if (graphCurrent) graphRenderStar(graphCurrent); else graphRenderOverview();
+        }
         let graphCurrent = null;
         let graphHistory = [];
 
@@ -1330,7 +1339,7 @@
         function graphPopulateTransactionSelect() {
             const select = document.getElementById('transactionSelect');
             select.innerHTML = '<option value="">Select a Layer 1 Transaction...</option>';
-            graphRoots.forEach(node => {
+            graphRoots.filter(matchesFlow).forEach(node => {
                 const option = document.createElement('option');
                 option.value = node.trans_id;
                 option.dataset.nodeId = node.node_id;
@@ -1344,7 +1353,8 @@
             container.innerHTML = '';
             graphCurrent = null;
 
-            if (!graphRoots.length) {
+            const visibleRoots = graphRoots.filter(matchesFlow);
+            if (!visibleRoots.length) {
                 const empty = document.createElement('div');
                 empty.className = 'loading';
                 empty.textContent = 'No valid Layer 1 transactions found.';
@@ -1357,7 +1367,7 @@
             const heading = document.createElement('div');
             heading.className = 'graph-overview-header';
             const title = document.createElement('h2');
-            title.textContent = `Layer 1 transactions (${graphRoots.length})`;
+            title.textContent = `Layer 1 transactions (${visibleRoots.length})`;
             const instruction = document.createElement('p');
             instruction.textContent = 'Choose a transaction to place it at the centre and reveal its connected Layer 2 transactions.';
             heading.append(title, instruction);
@@ -1365,7 +1375,7 @@
 
             const grid = document.createElement('div');
             grid.className = 'graph-overview-grid';
-            graphRoots.forEach((node, index) => {
+            visibleRoots.forEach((node, index) => {
                 const card = document.createElement('div');
                 card.className = 'graph-overview-card';
                 card.style.animationDelay = `${Math.min(index, 14) * 35}ms`;
@@ -1394,7 +1404,7 @@
             const container = document.getElementById('flowDiagram');
             container.innerHTML = '';
             const node = data.node;
-            const children = data.children || [];
+            const children = (data.children || []).filter(matchesFlow);
 
             const toolbar = document.createElement('div');
             toolbar.className = 'graph-toolbar';
