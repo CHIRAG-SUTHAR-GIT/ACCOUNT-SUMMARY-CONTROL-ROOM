@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analyzer settings</title>
+<style>
+* { box-sizing:border-box}
+body { margin:0;background:#eef2f6;color:#172b41;font:15px system-ui,sans-serif}
+header { background:#152d46;color:white;padding:22px max(24px,calc((100% - 1080px)/2));display:flex;align-items:center;justify-content:space-between;gap:20px}
+header a { color:#d7e8ff;text-decoration:none}
+main { max-width:1080px;margin:32px auto;padding:0 20px}
+h1 { font-size:28px;margin:0}
+h2 { font-size:19px;margin:0 0 20px}
+p { line-height:1.5;color:#516579}
+section { background:white;border:1px solid #dce4ed;border-radius:12px;padding:24px;margin-bottom:18px}
+.grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
+label { display:block;font-weight:600}
+input:not([type=checkbox]),select { display:block;width:100%;margin-top:7px;padding:10px 12px;border:1px solid #aebed0;border-radius:6px;font:inherit;background:white}
+small { display:block;color:#596d80;font-weight:400;margin-top:5px}
+.check { display:flex;gap:10px;align-items:center;padding:8px 0}
+.check input { width:18px;height:18px;accent-color:#1769aa}
+button { border:0;border-radius:6px;background:#1769aa;color:white;padding:11px 18px;font:600 15px system-ui;cursor:pointer}
+.secondary { background:#e4ebf2;color:#203d57}
+.notice { padding:14px;border-radius:7px;background:#e0f5e6;color:#165c30}
+.error { background:#ffe3e3;color:#8c2525}
+.actions { display:flex;gap:12px;flex-wrap:wrap}
+.metrics { display:flex;gap:28px;flex-wrap:wrap}
+.metrics strong { display:block;font-size:25px;margin-top:4px}
+.login { max-width:460px;margin:60px auto}
+header form { margin:0}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #56a6f3;outline-offset:2px}
+</style>
+</head>
+<body>
+<header>
+<a href="/">← Transaction analyzer</a>
+<h1>Administration</h1>
+{% if authorized %}
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button name="action" value="logout" class="secondary">Sign out</button>
+</form>
+{% endif %}
+</header>
+<main>
+{% if error %}
+<p class="notice error" role="alert">{{ error }}</p>
+{% endif %}
+{% if not authorized %}
+<section class="login">
+<h2>Administrator sign in</h2>
+{% if configured %}
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label>Password<input name="password" type="password" required autocomplete="current-password">
+</label>
+<p>
+<button name="action" value="login">Sign in</button>
+</p>
+</form>
+{% else %}
+<p>Set the CMS_ADMIN_PASSWORD environment variable on the server to enable administration.</p>
+{% endif %}
+</section>
+{% else %}{% if saved %}
+<p class="notice" role="status">Settings saved. Reload the analyzer to see interface changes.</p>
+{% endif %}
+<section>
+<h2>Current analysis</h2>
+<div class="metrics">
+{% for label,value in health.items() %}
+<div>{{ label }}<strong>{{ value }}</strong>
+</div>
+{% endfor %}
+</div>
+</section>
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<section>
+<h2>Appearance & defaults</h2>
+<div class="grid">
+<label>Application title<input name="title" value="{{ cms.title }}" maxlength="160" required>
+</label>
+<label>Subtitle<input name="subtitle" value="{{ cms.subtitle }}" maxlength="160" required>
+</label>
+<label>Default view<select name="default_view">
+<option value="account" {% if cms.default_view == 'account' %}selected{% endif %}>Account</option>
+<option value="transaction" {% if cms.default_view == 'transaction' %}selected{% endif %}>Transaction ID</option>
+</select>
+</label>
+<label>Sound volume (%)<input type="number" name="sound_volume" min="0" max="100" value="{{ cms.sound_volume }}" required>
+</label>
+<label class="check">
+<input type="checkbox" name="sound_enabled" {% if cms.sound_enabled %}checked{% endif %}>Sound enabled by default</label>
+</div>
+</section>
+<section>
+<h2>Upload & analysis</h2>
+<div class="grid">
+<label>Maximum workbooks per upload<input type="number" name="max_files" min="1" max="500" value="{{ cms.max_files }}" required>
+</label>
+<label>Maximum request size (MB)<input type="number" name="max_upload_mb" min="1" max="250" value="{{ cms.max_upload_mb }}" required>
+</label>
+<label>Fixed recovery amount (₹)<input type="number" name="recovery_amount" min="0" max="1000000" step="0.01" value="{{ cms.recovery_amount }}" required>
+<small>Applied to the Others Less Than 500 sheet.</small>
+</label>
+<label>Status rounding tolerance (₹)<input type="number" name="status_tolerance" min="0" max="100" step="0.01" value="{{ cms.status_tolerance }}" required>
+<small>Pending balance above this amount is partial.</small>
+</label>
+<label class="check">
+<input type="checkbox" name="replace_upload" {% if cms.replace_upload %}checked{% endif %}>Replace previous analysis on upload by default</label>
+</div>
+</section>
+<section>
+<h2>Available features</h2>
+<div class="grid">
+{% for key,(label,endpoint) in features.items() %}
+<label class="check">
+<input type="checkbox" name="{{ key }}" {% if cms[key] %}checked{% endif %}>{{ label }}</label>
+{% endfor %}
+</div>
+</section>
+<div class="actions">
+<button name="action" value="save">Save settings</button>
+<button class="secondary" name="action" value="reset" formnovalidate onclick="return confirm('Restore all original settings?')">Restore defaults</button>
+</div>
+</form>
+{% endif %}
+</main>
+</body>
+</html>

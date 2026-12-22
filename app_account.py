@@ -4,6 +4,9 @@ import os
 import json
 import io
 import re
+import tempfile
+from pathlib import Path
+from cms import register_cms, setting
 from datetime import datetime
 from io import BytesIO
 
@@ -305,7 +308,7 @@ def rebuild_maps():
                             if trans_id not in processed_trans_ids_in_sheet:
                                 breakdown_map[trans_id].append({
                                     'sheet': sheet_name,
-                                    'amount': 500.0  # Always ₹500 for this sheet
+                                    'amount': setting('recovery_amount')  # Always ₹500 for this sheet
                                 })
                                 processed_trans_ids_in_sheet.add(trans_id)
                         elif shared_item:
@@ -323,7 +326,7 @@ def rebuild_maps():
                             if account_no not in processed_accounts_in_sheet:
                                 breakdown_map[account_no].append({
                                     'sheet': sheet_name,
-                                    'amount': 500.0  # Always ₹500 for this sheet
+                                    'amount': setting('recovery_amount')  # Always ₹500 for this sheet
                                 })
                                 processed_accounts_in_sheet.add(account_no)
                         elif shared_item:
@@ -347,8 +350,8 @@ def process_excel_file(filepath, is_first_file=False):
     global df_main, df_other_sheets, uploaded_files_count, last_processing_audit
     global last_duplicate_transaction_details
 
-    if is_first_file or df_main is None:
-        last_duplicate_transaction_details = []
+    previous = (df_main, {name: info.copy() for name, info in df_other_sheets.items()},
+                uploaded_files_count, last_duplicate_transaction_details, last_processing_audit)
     last_processing_audit = {
         'main_rows_read': 0,
         'main_rows_kept': 0,
@@ -374,10 +377,16 @@ def process_excel_file(filepath, is_first_file=False):
         
         if not money_transfer_sheet:
             print(f"DEBUG: Money Transfer sheet NOT FOUND in sheets: {xl.sheet_names}")
-            return False, f"Money Transfer sheet not found. Available sheets: {', '.join(xl.sheet_names)}"
+            raise ValueError(f"Money Transfer sheet not found. Available sheets: {', '.join(xl.sheet_names)}")
         
         # Load main sheet
         df_new_main = pd.read_excel(xl, sheet_name=money_transfer_sheet)
+        if len(df_new_main.columns) < 16:
+            raise ValueError("Money Transfer sheet must have at least 16 columns")
+        # Read every sheet before replacing or merging the current dataset.
+        new_sheets = {sheet: pd.read_excel(xl, sheet_name=sheet)
+                      for sheet in xl.sheet_names if sheet != money_transfer_sheet}
+        xl.close()
         print(f"DEBUG: Loaded main sheet with {len(df_new_main)} rows")
 
         # Audit repeated credit identities, but keep every source row.  The
@@ -418,11 +427,7 @@ def process_excel_file(filepath, is_first_file=False):
         df_main = df_main.reset_index(drop=True)
         
         # Load and merge other sheets
-        for sheet in xl.sheet_names:
-            if sheet == money_transfer_sheet:
-                continue
-            
-            df_sheet = pd.read_excel(xl, sheet_name=sheet)
+        for sheet, df_sheet in new_sheets.items():
             last_processing_audit['other_rows_read'] += len(df_sheet)
             
             # Determine amount column based on sheet name
@@ -454,12 +459,17 @@ def process_excel_file(filepath, is_first_file=False):
             len(sheet_info['data']) for sheet_info in df_other_sheets.values()
         )
         
-        uploaded_files_count += 1
+        uploaded_files_count = 1 if is_first_file else uploaded_files_count + 1
         rebuild_maps()
         return True, f"File processed successfully. Total files: {uploaded_files_count}"
         
     except Exception as e:
+        df_main, df_other_sheets, uploaded_files_count, last_duplicate_transaction_details, last_processing_audit = previous
+        rebuild_maps()
         return False, f"Error: {str(e)}"
+    finally:
+        if 'xl' in locals():
+            xl.close()
 
 def get_transaction_breakdown(trans_id, account_no=None):
     """Get breakdown from other sheets - ONLY NON-ZERO amounts - Optimized with breakdown_map
@@ -548,8 +558,8 @@ def calculate_status(child_trans_id, disputed_amount, current_layer, account_no=
     # Status logic
     if not has_children and not in_other_sheets:
         status = 'PENDING'
-    elif pending_amount > 0.01:  # Allow small rounding errors
-        status = 'PARTIAL'
+    elif round(pending_amount, 2) > setting('status_tolerance'):  # Allow small rounding errors
+        status = 'PARTIAL BOTH' if children_total > setting('status_tolerance') and updated_amount > setting('status_tolerance') else 'PARTIAL'
     else:
         status = 'COMPLETE'
     
@@ -1015,28 +1025,27 @@ def upload_file():
     if not files or files[0].filename == '':
         return jsonify({'success': False, 'message': 'No file selected'})
     
-    if len(files) > 100:
-        return jsonify({'success': False, 'message': 'Maximum 100 files allowed'})
+    if len(files) > setting('max_files'):
+        return jsonify({'success': False, 'message': f"Maximum {setting('max_files')} files allowed"})
     
     # Check if this is a fresh upload (clear previous data)
-    clear_data = request.form.get('clear_data', 'true').lower() == 'true'
+    clear_data = request.form.get('clear_data', str(setting('replace_upload'))).lower() == 'true'
     
-    if clear_data:
-        uploaded_files_count = 0
     
     success_count = 0
     error_messages = []
     
     for idx, file in enumerate(files):
-        if not file.filename.endswith(('.xlsx', '.xls')):
+        if not file.filename.lower().endswith(('.xlsx', '.xls')):
             error_messages.append(f"{file.filename}: Only Excel files allowed")
             continue
         
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], f'file_{idx}_{file.filename}')
-        file.save(filepath)
-        
-        is_first = (idx == 0 and clear_data)
-        success, message = process_excel_file(filepath, is_first_file=is_first)
+        # A unique temporary file avoids collisions and filename path traversal.
+        with tempfile.TemporaryDirectory(dir=app.config['UPLOAD_FOLDER']) as folder:
+            filepath = Path(folder) / ('upload' + Path(file.filename).suffix.lower())
+            file.save(filepath)
+            is_first = success_count == 0 and clear_data
+            success, message = process_excel_file(filepath, is_first_file=is_first)
         
         if success:
             success_count += 1
@@ -1054,7 +1063,8 @@ def upload_file():
 @app.route('/clear-data', methods=['POST'])
 def clear_data():
     """Clear all uploaded data"""
-    global df_main, df_other_sheets, uploaded_files_count
+    global df_main, df_other_sheets, uploaded_files_count, last_duplicate_transaction_details
+    last_duplicate_transaction_details = []
     df_main = None
     df_other_sheets = {}
     uploaded_files_count = 0
@@ -1144,7 +1154,7 @@ def get_other_sheets_total():
             use_col = 6
         elif 'others less' in sheet_lower:
             # For Others, each entry is ₹500
-            sheet_total = len(df) * 500.0
+            sheet_total = len(df) * setting('recovery_amount')
             breakdown[sheet_name] = {
                 'total': sheet_total,
                 'count': len(df)
@@ -1221,7 +1231,7 @@ def get_sheet_details(sheet_name):
         
         # Get amount
         if use_col is None:
-            amount = 500.0
+            amount = setting('recovery_amount')
         elif len(row) > use_col:
             amount = clean_amount(row.iloc[use_col])
         else:
@@ -1487,8 +1497,8 @@ def get_all_transactions():
                 summary_status = 'COMPLETE'
             elif total_debited == 0 and total_updated == 0:
                 summary_status = 'PENDING'
-            elif not_updated_amount > 0:
-                summary_status = 'PARTIAL'
+            elif round(not_updated_amount, 2) > setting('status_tolerance'):
+                summary_status = 'PARTIAL BOTH' if total_debited > setting('status_tolerance') and total_updated > setting('status_tolerance') else 'PARTIAL'
             else:
                 summary_status = 'COMPLETE'
 
@@ -1630,8 +1640,8 @@ def get_all_transactions_by_id():
                 summary_status = 'COMPLETE'
             elif total_debited == 0 and total_updated == 0:
                 summary_status = 'PENDING'
-            elif not_updated_amount > 0:
-                summary_status = 'PARTIAL'
+            elif round(not_updated_amount, 2) > setting('status_tolerance'):
+                summary_status = 'PARTIAL BOTH' if total_debited > setting('status_tolerance') and total_updated > setting('status_tolerance') else 'PARTIAL'
             else:
                 summary_status = 'COMPLETE'
 
@@ -1847,7 +1857,7 @@ def download_report():
                         elif status == 'COMPLETE':
                             cell.fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')  # Light Green
                             cell.font = Font(color='2E7D32', bold=True)  # Dark Green text
-                        elif status == 'PARTIAL':
+                        elif status.startswith('PARTIAL'):
                             cell.fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')  # Light Yellow
                             cell.font = Font(color='F57C00', bold=True)  # Dark Orange text
                         elif status == 'TRANSACTION CONTINUE':
@@ -1971,7 +1981,7 @@ def download_report():
             status_summary_row += 1
             
             # Status formulas - COUNTIF and SUMIF from Hierarchical Report
-            for status in ['PENDING', 'PARTIAL', 'COMPLETE', 'TRANSACTION CONTINUE']:
+            for status in ['PENDING', 'PARTIAL', 'PARTIAL BOTH', 'COMPLETE', 'TRANSACTION CONTINUE']:
                 summary_ws.cell(row=status_summary_row, column=1, value=status)
                 # Count formula
                 summary_ws.cell(row=status_summary_row, column=2).value = f"=COUNTIF('Hierarchical Report'!U:U,\"{status}\")"
@@ -1984,7 +1994,7 @@ def download_report():
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='FFCDD2', end_color='FFCDD2', fill_type='solid')
                 elif status == 'COMPLETE':
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')
-                elif status == 'PARTIAL':
+                elif status.startswith('PARTIAL'):
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')
                 elif status == 'TRANSACTION CONTINUE':
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='BBDEFB', end_color='BBDEFB', fill_type='solid')
@@ -2015,14 +2025,14 @@ def download_report():
             bank_summary_row += 1
             
             # Get unique banks for PARTIAL status with formulas (Column I = Debited Bank, Column U = Status, Column S = updated Amount)
-            partial_banks = df[df['Status'] == 'PARTIAL']['Debited Bank'].unique()
+            partial_banks = df[df['Status'].isin(['PARTIAL', 'PARTIAL BOTH'])]['Debited Bank'].unique()
             for bank in sorted(partial_banks):
                 if bank and str(bank).strip():
                     summary_ws.cell(row=bank_summary_row, column=1, value=str(bank))
                     # Count formula
-                    summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!U:U,\"PARTIAL\",'Hierarchical Report'!I:I,\"{bank}\")"
+                    summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!U:U,\"PARTIAL\",'Hierarchical Report'!I:I,\"{bank}\")+COUNTIFS('Hierarchical Report'!U:U,\"PARTIAL BOTH\",'Hierarchical Report'!I:I,\"{bank}\")"
                     # Sum updated Amount formula
-                    summary_ws.cell(row=bank_summary_row, column=3).value = f"=SUMIFS('Hierarchical Report'!S:S,'Hierarchical Report'!U:U,\"PARTIAL\",'Hierarchical Report'!I:I,\"{bank}\")"
+                    summary_ws.cell(row=bank_summary_row, column=3).value = f"=SUMIFS('Hierarchical Report'!S:S,'Hierarchical Report'!U:U,\"PARTIAL\",'Hierarchical Report'!I:I,\"{bank}\")+SUMIFS('Hierarchical Report'!S:S,'Hierarchical Report'!U:U,\"PARTIAL BOTH\",'Hierarchical Report'!I:I,\"{bank}\")"
                     summary_ws.cell(row=bank_summary_row, column=3).number_format = '₹#,##0.00'
                     bank_summary_row += 1
             
@@ -2188,7 +2198,7 @@ def download_leaf_nodes():
                         elif status == 'COMPLETE':
                             cell.fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')
                             cell.font = Font(color='2E7D32', bold=True)
-                        elif status == 'PARTIAL':
+                        elif status.startswith('PARTIAL'):
                             cell.fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')
                             cell.font = Font(color='F57C00', bold=True)
                         elif status == 'TRANSACTION CONTINUE':
@@ -2202,7 +2212,7 @@ def download_leaf_nodes():
             summary_data = []
             
             # Count by status
-            for status in ['PENDING', 'PARTIAL', 'COMPLETE']:
+            for status in ['PENDING', 'PARTIAL', 'PARTIAL BOTH', 'COMPLETE']:
                 status_data = df[df['Status'] == status]
                 if len(status_data) > 0:
                     summary_data.append({
@@ -2264,7 +2274,7 @@ def download_partial():
         
         # Filter only PARTIAL status
         df_full = pd.DataFrame(all_data)
-        df = df_full[df_full['Status'] == 'PARTIAL'].copy()
+        df = df_full[df_full['Status'].isin(['PARTIAL', 'PARTIAL BOTH'])].copy()
         
         if len(df) == 0:
             return jsonify({'success': False, 'message': 'No PARTIAL status transactions found'})
@@ -2382,6 +2392,21 @@ def download_account_summary():
         all_account_summary = []
         all_bank_data_list = []
         all_partial_bank_data_list = []
+
+        # Keep the partial-bank follow-up totals at transaction-ID grain.
+        # Account totals may contain a mix of partial and pending transaction
+        # IDs and must not pull the pending amounts into the partial view.
+        transaction_response = get_all_transactions_by_id()
+        transaction_summaries = (
+            transaction_response.get_json()
+            if hasattr(transaction_response, 'get_json')
+            else []
+        ) or []
+        transactions_by_ack = {}
+        for transaction in transaction_summaries:
+            ack_key = str(transaction.get('acknowledgement_no', '')).strip()
+            if ack_key:
+                transactions_by_ack.setdefault(ack_key, []).append(transaction)
 
         # Create helper series with stripped leading zeros for faster, accurate filtering
         # Improved account stripping to handle floats and varying formats
@@ -2556,8 +2581,8 @@ def download_account_summary():
                     summary_status = 'COMPLETED'
                 elif total_debited == 0 and total_updated == 0:
                     summary_status = 'PENDING'
-                elif not_updated_amount > 0:
-                    summary_status = 'PARTIAL'
+                elif round(not_updated_amount, 2) > setting('status_tolerance'):
+                    summary_status = 'PARTIAL BOTH' if total_debited > setting('status_tolerance') and total_updated > setting('status_tolerance') else 'PARTIAL'
                 else:
                     summary_status = 'COMPLETED'
                 
@@ -2603,18 +2628,29 @@ def download_account_summary():
                     if duplicate_info_str != "None":
                         bd['Duplicate Info'].append(duplicate_info_str)
 
-                    # 2. Partial Bank Wise
-                    if summary_status == 'PARTIAL':
-                        if account_bank not in partial_bank_data:
-                            partial_bank_data[account_bank] = {'Credited': 0, 'Debited': 0, 'Updated': 0, 'Breakdown': {}, 'Duplicate Info': []}
-                        pbd = partial_bank_data[account_bank]
-                        pbd['Credited'] += total_credited
-                        pbd['Debited'] += total_debited
-                        pbd['Updated'] += total_updated
-                        for s, a in breakdown_by_sheet.items():
-                            pbd['Breakdown'][s] = pbd['Breakdown'].get(s, 0) + a
-                        if duplicate_info_str != "None":
-                            pbd['Duplicate Info'].append(duplicate_info_str)
+            # Build the overnight partial-bank view from transaction statuses,
+            # not account totals that may combine partial and pending IDs.
+            for transaction in transactions_by_ack.get(current_ack, []):
+                if transaction.get('status') not in ('PARTIAL', 'PARTIAL BOTH'):
+                    continue
+                account_bank = str(transaction.get('bank_name') or 'N/A')
+                if account_bank == 'N/A':
+                    continue
+                if account_bank not in partial_bank_data:
+                    partial_bank_data[account_bank] = {
+                        'Credited': 0,
+                        'Debited': 0,
+                        'Updated': 0,
+                        'Breakdown': {},
+                        'Duplicate Info': [],
+                    }
+                pbd = partial_bank_data[account_bank]
+                pbd['Credited'] += float(transaction.get('total_credited') or 0)
+                pbd['Debited'] += float(transaction.get('total_debited') or 0)
+                pbd['Updated'] += float(transaction.get('updated_amount') or 0)
+                duplicate_info = str(transaction.get('duplicate_entry_info') or '')
+                if duplicate_info and duplicate_info != 'None':
+                    pbd['Duplicate Info'].append(duplicate_info)
                             
             def build_summary_list(data_dict, ack):
                 summary_list = []
@@ -2623,7 +2659,7 @@ def download_account_summary():
                     if b_info['Debited'] == 0 and b_info['Updated'] == 0:
                         b_status = 'PENDING'
                     elif b_not_updated > 0:
-                        b_status = 'PARTIAL'
+                        b_status = 'PARTIAL BOTH' if b_info['Debited'] > setting('status_tolerance') and b_info['Updated'] > setting('status_tolerance') else 'PARTIAL'
                     else:
                         b_status = 'COMPLETED'
                     
@@ -2651,13 +2687,31 @@ def download_account_summary():
         df_acc = pd.DataFrame(all_account_summary)
         df_bank = pd.DataFrame(all_bank_data_list)
         df_partial_bank = pd.DataFrame(all_partial_bank_data_list)
+        df_transaction = pd.DataFrame([
+            {
+                'Acknowledgement No': transaction.get('acknowledgement_no'),
+                'Bank Name': transaction.get('bank_name'),
+                'Account Number': transaction.get('account_number'),
+                'Credited Transaction ID': transaction.get('credited_transaction_id'),
+                'Debited Transaction ID': transaction.get('debited_transaction_id'),
+                'Total Credited Amount': transaction.get('total_credited', 0),
+                'Total Debited Amount': transaction.get('total_debited', 0),
+                'Updated Amount (Recovery)': transaction.get('updated_amount', 0),
+                'Not Updated Amount': transaction.get('not_updated_amount', 0),
+                'Status': transaction.get('status'),
+                'Found in Other Sheets': transaction.get('found_in_other_sheets'),
+                'Breakdown by Sheet': transaction.get('breakdown_by_sheet'),
+                'Duplicate Entry Info': transaction.get('duplicate_entry_info'),
+            }
+            for transaction in transaction_summaries
+        ])
         df_money_transfer_to_others = _money_transfer_to_others_frame()
         
         if len(df_acc) == 0:
             return jsonify({'success': False, 'message': 'No account data found'})
             
         # Sort all by Not Updated descending
-        for df in [df_acc, df_bank, df_partial_bank]:
+        for df in [df_acc, df_bank, df_partial_bank, df_transaction]:
             if len(df) > 0:
                 df.sort_values(by='Not Updated Amount', ascending=False, inplace=True)
 
@@ -2666,6 +2720,7 @@ def download_account_summary():
             df_acc.to_excel(writer, sheet_name='Account Wise Summary', index=False)
             df_bank.to_excel(writer, sheet_name='Bank Wise Summary', index=False)
             df_partial_bank.to_excel(writer, sheet_name='Partial Bank Wise Summary', index=False)
+            df_transaction.to_excel(writer, sheet_name='Transaction ID Wise Summary', index=False)
             df_money_transfer_to_others.to_excel(
                 writer,
                 sheet_name=MONEY_TRANSFER_TO_OTHERS_SHEET,
@@ -2689,7 +2744,7 @@ def download_account_summary():
                 top=Side(style='thin', color='D3D3D3'), bottom=Side(style='thin', color='D3D3D3')
             )
 
-            for sheet_name in ['Account Wise Summary', 'Bank Wise Summary', 'Partial Bank Wise Summary']:
+            for sheet_name in ['Account Wise Summary', 'Bank Wise Summary', 'Partial Bank Wise Summary', 'Transaction ID Wise Summary']:
                 worksheet = writer.sheets[sheet_name]
                 worksheet.auto_filter.ref = worksheet.dimensions
                 
@@ -2704,6 +2759,9 @@ def download_account_summary():
                 if sheet_name == 'Account Wise Summary':
                     col_widths = {'A': 35, 'B': 30, 'C': 25, 'D': 22, 'E': 22, 'F': 22, 'G': 22, 'H': 22, 'I': 15, 'J': 18, 'K': 60, 'L': 60}
                     amt_cols = [5, 6, 7, 8]; status_col = 9; yes_no_col = 10  # Updated for new column
+                elif sheet_name == 'Transaction ID Wise Summary':
+                    col_widths = {'A': 35, 'B': 30, 'C': 25, 'D': 24, 'E': 24, 'F': 22, 'G': 22, 'H': 22, 'I': 22, 'J': 18, 'K': 18, 'L': 60, 'M': 60}
+                    amt_cols = [6, 7, 8, 9]; status_col = 10; yes_no_col = 11
                 else: # Bank Wise summaries
                     col_widths = {'A': 35, 'B': 22, 'C': 22, 'D': 22, 'E': 22, 'F': 15, 'G': 18, 'H': 60, 'I': 60}
                     amt_cols = [2, 3, 4, 5]; status_col = 6; yes_no_col = 7
@@ -2888,22 +2946,14 @@ def download_transaction_id_summary():
                 total_updated = 0
                 breakdown_by_sheet = {}
                 
-                # Get breakdown by transaction ID and all associated account numbers
-                breakdown_items = []
-                breakdown_items.extend(get_transaction_breakdown(trans_id))
-                for acc_no in credited_account_numbers:
-                    breakdown_items.extend(get_transaction_breakdown(None, acc_no))
-                
-                # Deduplicate breakdown items by (sheet, amount)
-                seen_breakdown = set()
-                for item in breakdown_items:
-                    key = (item['sheet'], item['amount'])
-                    if key not in seen_breakdown:
-                        seen_breakdown.add(key)
-                        sheet = item['sheet']
-                        amount = item['amount']
-                        total_updated += amount
-                        breakdown_by_sheet[sheet] = breakdown_by_sheet.get(sheet, 0) + amount
+                # Transaction-ID summaries must use only recovery matched to
+                # this transaction ID. Account-level matches cannot be safely
+                # assigned to every transaction held in the same account.
+                for item in get_transaction_breakdown(trans_id):
+                    sheet = item['sheet']
+                    amount = item['amount']
+                    total_updated += amount
+                    breakdown_by_sheet[sheet] = breakdown_by_sheet.get(sheet, 0) + amount
 
                 breakdown_text = "; ".join([f"{sheet}: ₹{amt:,.2f}" for sheet, amt in breakdown_by_sheet.items()]) if breakdown_by_sheet else "None"
 
@@ -2914,8 +2964,8 @@ def download_transaction_id_summary():
                     summary_status = 'COMPLETED'
                 elif total_debited == 0 and total_updated == 0:
                     summary_status = 'PENDING'
-                elif (total_credited - (total_debited + total_updated)) > 0.01:  # Allow small rounding errors
-                    summary_status = 'PARTIAL'
+                elif round(total_credited - (total_debited + total_updated), 2) > setting('status_tolerance'):  # Allow small rounding errors
+                    summary_status = 'PARTIAL BOTH' if total_debited > setting('status_tolerance') and total_updated > setting('status_tolerance') else 'PARTIAL'
                 else:
                     summary_status = 'COMPLETED'
 
@@ -3723,7 +3773,7 @@ def get_cashout_data(root_trans_id):
             
             # Get amount - use disputed amount for ATM and cheque
             if category == 'others':
-                amount = 500.0
+                amount = setting('recovery_amount')
             elif category == 'atm':
                 # For ATM, use Disputed Amount (column 6)
                 amount = clean_amount(row.iloc[6]) if len(row) > 6 else 0
@@ -3932,33 +3982,28 @@ def download_flow_diagram(trans_id):
 
 def generate_flow_diagram_html(data):
     """Generate standalone HTML for flow diagram"""
-    # Read the template
-    with open('templates/flow_diagram.html', 'r', encoding='utf-8') as f:
-        template = f.read()
-    
-    # Inject data as JavaScript
-    data_json = json.dumps(data, indent=2)
-    
-    # Modify template to be standalone
-    standalone_html = template.replace(
-        'window.onload = function() {',
-        f'''
-        let flowData = {data_json};
-        
+    template = (Path(app.root_path) / 'templates' / 'flow_diagram.html').read_text(encoding='utf-8')
+    # Prevent workbook values from closing the script element in the export.
+    data_json = json.dumps(data, ensure_ascii=True).replace('<', '\\u003c')
+    script = f"""<script>
         window.onload = function() {{
-            // Hide controls for standalone version
             document.querySelector('.controls').style.display = 'none';
-            
-            // Render diagram immediately
+            flowData = {data_json};
             renderFlowDiagram(flowData);
-            
-            // Original onload code (disabled)
-            return;
-        '''
-    )
-    
-    return standalone_html
+        }};
+    </script>"""
+    return template.replace('</body>', script + '</body>')
 
+
+def analyzer_health():
+    return {'Files loaded': uploaded_files_count,
+            'Transaction rows': 0 if df_main is None else len(df_main),
+            'Recovery sheets': len(df_other_sheets),
+            'Duplicate credits': len(last_duplicate_transaction_details)}
+
+
+register_cms(app, rebuild_maps, analyzer_health)
 
 if __name__ == '__main__':
-    app.run(debug=False, port=5001, host='127.0.0.1')
+    app.run(debug=False, port=int(os.environ.get('PORT', 5001)),
+            host='0.0.0.0' if os.environ.get('PORT') else '127.0.0.1')

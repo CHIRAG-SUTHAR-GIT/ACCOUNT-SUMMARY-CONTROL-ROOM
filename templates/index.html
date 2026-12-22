@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Transaction Tracker - Gujarat Cyber Police</title>
+    <title>{{ cms.title if cms is defined else "Transaction Tracker - Gujarat Cyber Police" }}</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     
     <!-- Sound Notification System -->
@@ -12,7 +12,7 @@
         const SoundNotification = {
             audioPool: [],
             poolSize: 10,
-            enabled: true,
+            enabled: {{ cms.sound_enabled | tojson if cms is defined else "true" }},
             initialized: false,
             
             init() {
@@ -22,7 +22,7 @@
                     // Create a pool of audio elements for overlapping sounds
                     for (let i = 0; i < this.poolSize; i++) {
                         const audio = new Audio('/static/notification.wav');
-                        audio.volume = 0.4; // Set volume to 40%
+                        audio.volume = {{ cms.sound_volume / 100 if cms is defined else 0.4 }}; // Configured notification volume
                         audio.preload = 'auto';
                         this.audioPool.push(audio);
                     }
@@ -33,6 +33,7 @@
                     if (savedState !== null) {
                         this.enabled = savedState === 'true';
                     }
+                    updateSoundButton(this.enabled);
                 } catch (e) {
                     console.warn('Audio initialization failed:', e);
                     this.enabled = false;
@@ -502,6 +503,11 @@
             100% { background-position: 200% 0%; }
         }
     </style>
+{% if cms is defined %}<style>
+{% for key, selector in [('upload', '#fileInput, .upload-box button:first-of-type'), ('clear', '.upload-box button:last-of-type'), ('report', '#downloadBtn'), ('leaf', '#downloadLeafBtn'), ('partial', '#downloadPartialBtn'), ('account_summary', '#downloadSummaryBtn'), ('transaction_summary', '#downloadTransactionIdSummaryBtn'), ('flow', '#flowDiagramBtn'), ('excluded', '#excludedRecordsBtn')] %}
+{% if not cms[key] %}{{ selector }} { display: none !important; }{% endif %}
+{% endfor %}
+</style>{% endif %}
 </head>
 <body>
     <!-- Upload Spinner Overlay -->
@@ -522,8 +528,9 @@
 
     <div class="container">
         <div class="header" style="position: relative;">
-            <h1>🔍 Transaction Tracker System</h1>
-            <p>Gujarat Cyber Police - Fraud Transaction Analysis Tool</p>
+            <h1>🔍 {{ cms.title if cms is defined else "Transaction Tracker System" }}</h1>
+            <p>{{ cms.subtitle if cms is defined else "Gujarat Cyber Police - Fraud Transaction Analysis Tool" }}</p>
+            {% if cms is defined %}<a href="/cms" style="display:inline-block;margin-top:10px;color:inherit;font-weight:600">Administration</a>{% endif %}
             
             <!-- Sound Toggle Button -->
             <button id="soundToggle" onclick="toggleSound()" style="position: absolute; top: 20px; right: 20px; background: #4CAF50; color: white; border: none; padding: 10px 15px; border-radius: 20px; cursor: pointer; font-size: 14px; display: flex; align-items: center; gap: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); transition: all 0.3s;">
@@ -535,7 +542,7 @@
         <div class="upload-section">
             <h3 style="margin-bottom: 15px; color: #1976D2;">Upload Excel Files (Multiple Files Supported)</h3>
             <p style="color: #666; font-size: 13px; margin-bottom: 10px;">
-                📁 You can select up to 100 files at once. All data will be merged together.
+                📁 You can select up to {{ cms.max_files if cms is defined else 100 }} files at once ({{ cms.max_upload_mb if cms is defined else 50 }} MB total). Files in this upload will be merged together.
             </p>
             <div class="upload-box">
                 <input type="file" id="fileInput" accept=".xlsx,.xls" multiple>
@@ -620,6 +627,7 @@
                             <option value="">All Statuses</option>
                             <option value="PENDING">PENDING</option>
                             <option value="PARTIAL">PARTIAL</option>
+                            <option value="PARTIAL BOTH">PARTIAL BOTH</option>
                             <option value="COMPLETE">COMPLETE</option>
                             <option value="TRANSACTION CONTINUE">TRANSACTION CONTINUE</option>
                         </select>
@@ -811,7 +819,7 @@
         let currentParentId = null;
         let breadcrumbStack = [];
         let allTransactions = []; // Store all transactions for filtering
-        let currentView = 'account'; // 'account' or 'transaction'
+        let currentView = '{{ cms.default_view if cms is defined else "account" }}'; // 'account' or 'transaction'
         
         function formatBreakdownDetails(breakdownText) {
             if (!breakdownText || breakdownText === 'None') {
@@ -1094,7 +1102,7 @@
                 
                 const statusUpper = status.trim().toUpperCase();
                 
-                if (statusUpper === 'PARTIAL') {
+                if (statusUpper.startsWith('PARTIAL')) {
                     // For PARTIAL: show total not updated amount
                     totalAmount = filtered.reduce((sum, trans) => sum + (trans.not_updated_amount || 0), 0);
                     amountLabel = 'Total Not Updated Amount (PARTIAL)';
@@ -1227,7 +1235,9 @@
             if (btn2) console.log('Button 2 display:', window.getComputedStyle(btn2).display);
             
             // Initialize the view on page load
-            switchView('account');
+            SoundNotification.init();
+            updateSoundButton(SoundNotification.enabled);
+            switchView('{{ cms.default_view if cms is defined else "account" }}');
         });
         
         async function uploadFile() {
@@ -1240,9 +1250,9 @@
                 return;
             }
             
-            if (files.length > 100) {
+            if (files.length > {{ cms.max_files if cms is defined else 100 }}) {
                 SoundNotification.error();
-                showMessage('Maximum 100 files allowed', 'error');
+                showMessage('Maximum {{ cms.max_files if cms is defined else 100 }} files allowed', 'error');
                 return;
             }
             
@@ -1250,7 +1260,7 @@
             for (let i = 0; i < files.length; i++) {
                 formData.append('file', files[i]);
             }
-            formData.append('clear_data', 'true');
+            formData.append('clear_data', '{{ (cms.replace_upload | string | lower) if cms is defined else "true" }}');
             
             // Show spinner
             const spinner = document.getElementById('uploadSpinner');
@@ -1341,7 +1351,7 @@
         
         async function loadMinLayer() {
             // Load account view by default
-            switchView('account');
+            switchView('{{ cms.default_view if cms is defined else "account" }}');
         }
         
         async function downloadReport() {
@@ -1893,7 +1903,10 @@
         }
         
         function toggleSound() {
-            const enabled = SoundNotification.toggle();
+            updateSoundButton(SoundNotification.toggle());
+        }
+
+        function updateSoundButton(enabled) {
             const button = document.getElementById('soundToggle');
             const icon = document.getElementById('soundIcon');
             const text = document.getElementById('soundText');

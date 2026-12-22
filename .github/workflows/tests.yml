@@ -27,7 +27,7 @@ jobs:
       
       - name: Run tests
         run: |
-          pytest --cov=. --cov-report=xml -v
+          pytest test_cms.py test_strict_deduplication.py --cov=. --cov-report=xml -v
       
       - name: Upload coverage
         uses: codecov/codecov-action@v3

@@ -193,8 +193,8 @@ def calculate_status(child_trans_id, disputed_amount, current_layer):
     # Status logic
     if not has_children and not in_other_sheets:
         status = 'PENDING'
-    elif pending_amount > 0.01:  # Allow small rounding errors
-        status = 'PARTIAL'
+    elif round(pending_amount, 2) > 0.01:  # Allow small rounding errors
+        status = 'PARTIAL BOTH' if children_total > 0.01 and updated_amount > 0.01 else 'PARTIAL'
     else:
         status = 'COMPLETE'
     
@@ -748,7 +748,7 @@ def download_report():
                         elif status == 'COMPLETE':
                             cell.fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')  # Light Green
                             cell.font = Font(color='2E7D32', bold=True)  # Dark Green text
-                        elif status == 'PARTIAL':
+                        elif status.startswith('PARTIAL'):
                             cell.fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')  # Light Yellow
                             cell.font = Font(color='F57C00', bold=True)  # Dark Orange text
                         elif status == 'TRANSACTION CONTINUE':
@@ -872,7 +872,7 @@ def download_report():
             status_summary_row += 1
             
             # Status formulas - COUNTIF and SUMIF from Hierarchical Report
-            for status in ['PENDING', 'PARTIAL', 'COMPLETE', 'TRANSACTION CONTINUE']:
+            for status in ['PENDING', 'PARTIAL', 'PARTIAL BOTH', 'COMPLETE', 'TRANSACTION CONTINUE']:
                 summary_ws.cell(row=status_summary_row, column=1, value=status)
                 # Count formula
                 summary_ws.cell(row=status_summary_row, column=2).value = f"=COUNTIF('Hierarchical Report'!T:T,\"{status}\")"
@@ -885,7 +885,7 @@ def download_report():
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='FFCDD2', end_color='FFCDD2', fill_type='solid')
                 elif status == 'COMPLETE':
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')
-                elif status == 'PARTIAL':
+                elif status.startswith('PARTIAL'):
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')
                 elif status == 'TRANSACTION CONTINUE':
                     summary_ws.cell(row=status_summary_row, column=1).fill = PatternFill(start_color='BBDEFB', end_color='BBDEFB', fill_type='solid')
@@ -916,14 +916,14 @@ def download_report():
             bank_summary_row += 1
             
             # Get unique banks for PARTIAL status with formulas
-            partial_banks = df[df['Status'] == 'PARTIAL']['Debited Bank'].unique()
+            partial_banks = df[df['Status'].isin(['PARTIAL', 'PARTIAL BOTH'])]['Debited Bank'].unique()
             for bank in sorted(partial_banks):
                 if bank and str(bank).strip():
                     summary_ws.cell(row=bank_summary_row, column=1, value=str(bank))
                     # Count formula
-                    summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!T:T,\"PARTIAL\",'Hierarchical Report'!H:H,\"{bank}\")"
+                    summary_ws.cell(row=bank_summary_row, column=2).value = f"=COUNTIFS('Hierarchical Report'!T:T,\"PARTIAL\",'Hierarchical Report'!H:H,\"{bank}\")+COUNTIFS('Hierarchical Report'!T:T,\"PARTIAL BOTH\",'Hierarchical Report'!H:H,\"{bank}\")"
                     # Sum updated Amount formula
-                    summary_ws.cell(row=bank_summary_row, column=3).value = f"=SUMIFS('Hierarchical Report'!R:R,'Hierarchical Report'!T:T,\"PARTIAL\",'Hierarchical Report'!H:H,\"{bank}\")"
+                    summary_ws.cell(row=bank_summary_row, column=3).value = f"=SUMIFS('Hierarchical Report'!R:R,'Hierarchical Report'!T:T,\"PARTIAL\",'Hierarchical Report'!H:H,\"{bank}\")+SUMIFS('Hierarchical Report'!R:R,'Hierarchical Report'!T:T,\"PARTIAL BOTH\",'Hierarchical Report'!H:H,\"{bank}\")"
                     summary_ws.cell(row=bank_summary_row, column=3).number_format = '₹#,##0.00'
                     bank_summary_row += 1
             
@@ -1089,7 +1089,7 @@ def download_leaf_nodes():
                         elif status == 'COMPLETE':
                             cell.fill = PatternFill(start_color='C8E6C9', end_color='C8E6C9', fill_type='solid')
                             cell.font = Font(color='2E7D32', bold=True)
-                        elif status == 'PARTIAL':
+                        elif status.startswith('PARTIAL'):
                             cell.fill = PatternFill(start_color='FFE082', end_color='FFE082', fill_type='solid')
                             cell.font = Font(color='F57C00', bold=True)
                         elif status == 'TRANSACTION CONTINUE':
@@ -1103,7 +1103,7 @@ def download_leaf_nodes():
             summary_data = []
             
             # Count by status
-            for status in ['PENDING', 'PARTIAL', 'COMPLETE']:
+            for status in ['PENDING', 'PARTIAL', 'PARTIAL BOTH', 'COMPLETE']:
                 status_data = df[df['Status'] == status]
                 if len(status_data) > 0:
                     summary_data.append({
@@ -1165,7 +1165,7 @@ def download_partial():
         
         # Filter only PARTIAL status
         df_full = pd.DataFrame(all_data)
-        df = df_full[df_full['Status'] == 'PARTIAL'].copy()
+        df = df_full[df_full['Status'].isin(['PARTIAL', 'PARTIAL BOTH'])].copy()
         
         if len(df) == 0:
             return jsonify({'success': False, 'message': 'No PARTIAL status transactions found'})
@@ -1264,5 +1264,12 @@ def download_partial():
     except Exception as e:
         return jsonify({'success': False, 'message': f'Error: {str(e)}'})
 
+# Both supported web entry points serve the full account analyzer and its CMS.
+# The historical helpers above remain available to scripts importing them.
+from app_account import app as analyzer_app
+
+app = analyzer_app
+
 if __name__ == '__main__':
-    app.run(debug=False, port=5000, host='127.0.0.1')
+    app.run(debug=False, port=int(os.environ.get('PORT', 5000)),
+            host='0.0.0.0' if os.environ.get('PORT') else '127.0.0.1')

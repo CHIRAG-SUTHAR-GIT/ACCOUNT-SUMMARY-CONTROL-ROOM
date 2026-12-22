@@ -209,6 +209,14 @@ MAX_PROCESSES=4
 LOG_LEVEL=INFO
 ```
 
+### Analyzer administration
+
+The main web application (`app_account.py`) includes a CMS at `/cms`, accessible from the analyzer header. Set `CMS_ADMIN_PASSWORD` and a long random `CMS_SECRET_KEY` in the hosting environment. Administrators can change branding, upload limits, upload behavior, default view, sound, recovery amount, status tolerance and availability of each report, flow diagram and data operation. Changes take effect on subsequent requests. Restore defaults is available in the CMS.
+
+Settings are written atomically to `instance/analyzer-settings.json`. On Render, set `CMS_SETTINGS_PATH` to an absolute path on a persistent disk to retain changes across deploys. The analyzer stores the current workbook analysis in process memory, so use one web worker. The overnight batch processor continues to use its original calculation defaults. Start locally with `python app_account.py`. For Render use `gunicorn --workers 1 --threads 4 app_account:app` (the `app:app` entry point also serves the same analyzer). Both Python launch scripts use Render's `PORT` when present.
+
+Run the automated web and deduplication tests with `python -m pytest test_cms.py test_strict_deduplication.py -q`. The older `test_*.py` scripts are manual diagnostics that require local workbooks or an already-running server.
+
 ### Database Configuration
 
 The system uses SQLite for consolidated data storage. Key tables:
