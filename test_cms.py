@@ -157,3 +157,16 @@ def test_sheet_rules_column_mapping_and_export_names(client):
     response = client.get('/download-account-summary')
     assert 'Custom_Pivot_' in response.headers['Content-Disposition']
     assert _save(client, bank_rules=[{'name':'Bank A','aliases':['same'],'group':''},{'name':'Bank B','aliases':['same'],'group':''}]).status_code == 200
+
+
+def test_historical_web_entrypoints_include_cms(client):
+    import importlib
+    for module_name in ('app', 'app_account', 'app_new', 'app_final', 'app_direct'):
+        module = importlib.import_module(module_name)
+        assert module.app is app_account.app
+        response = module.app.test_client().get('/cms')
+        assert response.status_code == 200
+        assert b'Administrator sign in' in response.data
+    health = client.get('/health')
+    assert health.status_code == 200
+    assert health.json['cms_available'] is True

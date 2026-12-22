@@ -1022,6 +1022,13 @@ def process_children_merged_account(parent_account, level, parent_path, parent_c
     
     return children_data
 
+@app.route('/health')
+def health_check():
+    """Identify the running web application and its deployed revision."""
+    return jsonify(status='ok', application='account-transaction-analyzer',
+                   cms_available=True, revision=os.environ.get('RENDER_GIT_COMMIT', 'local'))
+
+
 @app.route('/')
 def index():
     response = render_template('index.html')

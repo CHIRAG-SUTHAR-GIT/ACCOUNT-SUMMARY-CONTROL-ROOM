@@ -620,6 +620,11 @@ def download_report():
     except Exception as e:
         return jsonify({'success': False, 'message': f'Error generating report: {str(e)}'})
 
+# Keep historical helper functions importable while serving the maintained analyzer.
+from app_account import app as analyzer_app
+
+app = analyzer_app
+
 if __name__ == '__main__':
-    init_database()
-    app.run(debug=True, port=5000)
+    app.run(debug=False, port=int(os.environ.get('PORT', 5000)),
+            host='0.0.0.0' if os.environ.get('PORT') else '127.0.0.1')
