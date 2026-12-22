@@ -84,9 +84,14 @@ def bank_lookup():
 
 
 def include_bank_in_pivots(value):
-    names = {key_text(bank_name(part)) for part in str(value).split(';')}
-    return not any(key_text(rule['name']) in names and not rule.get('include_in_pivots', True)
-                   for rule in setting('bank_rules'))
+    if has_request_context() and 'cms_excluded_pivots' in g:
+        excluded = g.cms_excluded_pivots
+    else:
+        excluded = {key_text(rule['name']) for rule in setting('bank_rules')
+                    if not rule.get('include_in_pivots', True)}
+        if has_request_context():
+            g.cms_excluded_pivots = excluded
+    return not any(key_text(bank_name(part)) in excluded for part in str(value).split(';'))
 
 
 def bank_group(value):
@@ -98,8 +103,14 @@ def bank_group(value):
 
 
 def sheet_rule(name):
-    return next((rule for rule in setting('sheet_rules')
-                 if key_text(name) in {key_text(alias) for alias in [rule['name'], *rule['aliases']]}), None)
+    if has_request_context() and 'cms_sheet_lookup' in g:
+        lookup = g.cms_sheet_lookup
+    else:
+        lookup = {key_text(alias): rule for rule in setting('sheet_rules')
+                  for alias in [rule['name'], *rule['aliases']]}
+        if has_request_context():
+            g.cms_sheet_lookup = lookup
+    return lookup.get(key_text(name))
 
 
 def report_prefix(key):
